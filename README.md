@@ -8,7 +8,19 @@
 
 **[Скачать Forkop с Telegram-ботом](https://github.com/Sasha174ru/forkop-telegram/releases/tag/2.0.0-telegram.3)** · **[Установка и привязка бота](forkop-telegram/README.md)**
 
-Для чистого OpenWrt распакуйте архив релиза и запустите `sh forkop-telegram/install.sh --with-forkop` из каталога архива. Для роутера, где уже установлен Forkop 2.0.0, запустите ту же команду без `--with-forkop`.
+Установка из Termius по SSH под `root`. Команда ставит Forkop 2.0.0 на чистый OpenWrt или добавляет службу бота к уже установленному Forkop 2.0.0.
+
+```sh
+sh <(wget -O - https://raw.githubusercontent.com/Sasha174ru/forkop-telegram/telegram/install-telegram.sh)
+```
+
+Если оболочка не принимает синтаксис `<(...)`, используйте:
+
+```sh
+f=$(mktemp) && wget -O "$f" https://raw.githubusercontent.com/Sasha174ru/forkop-telegram/telegram/install-telegram.sh && sh "$f"
+```
+
+Токен и Telegram ID добавляются отдельно по инструкции. Ручная установка из архива тоже доступна.
 
 [![Релиз](https://img.shields.io/github/v/release/ushan0v/forkop?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7&color=0d9488)](https://github.com/ushan0v/forkop/releases/latest)
 [![Документация](https://img.shields.io/badge/%D0%B4%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%B0%D1%86%D0%B8%D1%8F-ushan0v.github.io-0d9488)](https://ushan0v.github.io/forkop/)
