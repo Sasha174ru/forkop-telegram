@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=99
+STOP=10
+start_service() {
+    [ -s /etc/forkop-telegram/token ] && [ -s /etc/forkop-telegram/owner ] || return 1
+    procd_open_instance
+    procd_set_param command /usr/bin/ucode /usr/libexec/forkop-telegram.uc run
+    procd_set_param respawn 3600 10 5
+    procd_set_param term_timeout 5
+    procd_close_instance
+}

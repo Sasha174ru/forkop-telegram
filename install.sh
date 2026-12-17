@@ -844,11 +844,17 @@ fetch_or_fail() { # fetch_or_fail URL FILE NAME RELEASE: a file of a release, or
 	fail 1 network "$(t 'Cannot download %s' 'Не удалось скачать %s' "$3")" "$(network_hint)"
 }
 
-fetch_release() { # fetch_release forkop|core: the latest release's manifest, and from the API its files
+fetch_release() { # fetch_release forkop|core: the release manifest, and from the API its files
 	local repo=$FORKOP_REPO name=Forkop package=forkop manifest="$WORK/$1.json" url status=0
-	[ "$1" = forkop ] || repo=$CORE_REPO name=sing-box-forkop package=sing-box-forkop
+	local ref=${FORKOP_RELEASE_REF:-} endpoint=latest
+	[ "$1" = forkop ] || repo=$CORE_REPO name=sing-box-forkop package=sing-box-forkop ref=${FORKOP_CORE_RELEASE_REF:-}
+	case $ref in
+		'') ;;
+		*[!A-Za-z0-9._-]*) fail 1 release "Invalid release reference for $name" ;;
+		*) endpoint=tags/$ref ;;
+	esac
 	if [ -z "$MIRROR" ]; then
-		download "$API_URL/repos/$repo/releases/latest" "$WORK/$1.release"
+		download "$API_URL/repos/$repo/releases/$endpoint" "$WORK/$1.release"
 		status=$?
 	fi
 	if [ "$status" = 0 ]; then
