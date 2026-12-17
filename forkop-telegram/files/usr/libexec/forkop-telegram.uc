@@ -3568,8 +3568,11 @@ function nativeTunnelAction(op,id,arg,confirmed){
  return nativeTunnelView(c,id,peer);
 }
 let ovpnLimit=131072;
+function validTelegramDocumentId(id){
+ return type(id)=="string"&&length(id)<=512&&!!match(id,/^[A-Za-z0-9_-]+$/);
+}
 function telegramDocument(doc,limit){
- if(!doc||!match(doc.file_id||"",/^[A-Za-z0-9_-]{1,512}$/)||
+ if(!doc||!validTelegramDocumentId(doc.file_id)||
     (doc.file_size!=null&&(doc.file_size<1||doc.file_size>limit)))return null;
  let info=api("getFile",{file_id:doc.file_id})?.result;
  let path=info?.file_path||"";
@@ -4813,6 +4816,8 @@ function monitor(){
 }
 if(!match(owner,/^[1-9][0-9]{4,15}$/))exit(1);
 if(mode=="test"){
+ if(!validTelegramDocumentId("Fixture_A-1")||validTelegramDocumentId("")||validTelegramDocumentId("Fixture/A"))
+  die("Telegram document ID");
  let u={message:{from:{id:int(owner)},chat:{id:int(owner),type:"private"}}};
  if(!allowed(u)||allowed({})||allowed({message:{chat:u.message.chat,from:{id:0}}}))exit(4);
  u.message.chat.type="group"; if(allowed(u))exit(5);

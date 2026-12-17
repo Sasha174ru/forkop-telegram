@@ -6,7 +6,7 @@
 
 Этот форк основан на [Forkop 2.0.0](https://github.com/ushan0v/forkop/releases/tag/2.0.0). Telegram-бот добавлен отдельной службой, которую владелец роутера настраивает и включает сам. Бот поддерживает секции, подписки, VPN-серверы, настройки, статус, дашборд, мониторинг, логи и компоненты Forkop.
 
-**[Скачать Forkop с Telegram-ботом](https://github.com/Sasha174ru/forkop-telegram/releases/tag/2.0.0-telegram.2)** · **[Установка и привязка бота](forkop-telegram/README.md)**
+**[Скачать Forkop с Telegram-ботом](https://github.com/Sasha174ru/forkop-telegram/releases/tag/2.0.0-telegram.3)** · **[Установка и привязка бота](forkop-telegram/README.md)**
 
 Для чистого OpenWrt распакуйте архив релиза и запустите `sh forkop-telegram/install.sh --with-forkop` из каталога архива. Для роутера, где уже установлен Forkop 2.0.0, запустите ту же команду без `--with-forkop`.
 

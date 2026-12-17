@@ -6,13 +6,13 @@
 
 ## Установка на OpenWrt
 
-Скачайте [архив релиза](https://github.com/Sasha174ru/forkop-telegram/releases/tag/2.0.0-telegram.2) и файл `SHA256SUMS`. Скопируйте их в `/tmp` роутера. Выполните по SSH:
+Скачайте [архив релиза](https://github.com/Sasha174ru/forkop-telegram/releases/tag/2.0.0-telegram.3) и файл `SHA256SUMS`. Скопируйте их в `/tmp` роутера. Выполните по SSH:
 
 ```sh
 cd /tmp
 sha256sum -c SHA256SUMS
-tar -xzf forkop-2.0.0-telegram.2.tar.gz
-cd forkop-2.0.0-telegram.2
+tar -xzf forkop-2.0.0-telegram.3.tar.gz
+cd forkop-2.0.0-telegram.3
 sh forkop-telegram/install.sh --with-forkop
 ```
 
