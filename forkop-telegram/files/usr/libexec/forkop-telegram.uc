@@ -194,6 +194,7 @@ function items(c,kind){
 function secList(c){return items(c,"section");}
 function reset(){for(let file in [draft,base,saved,saved+".base"])fs.unlink(file);}
 function saveDraft(){write(saved,fs.readfile(draft));write(saved+".base",fs.readfile(base));}
+let applyRouteReport;
 function applyDraft(){
  if(mode!="run")return "Проверка без применения";
  if(system("test -z \"$(uci changes forkop)\"")!=0||fs.readfile(base)!=fs.readfile(live))
@@ -204,10 +205,11 @@ function applyDraft(){
  write(dir+"before-apply",old);write(live,raw);
  let rc=system("/etc/init.d/forkop reload on_config_change >/dev/null 2>&1");
  let current=rc==0?proxies():null;
- let selectorsOk=!length(active)||length(filter(active,x=>current?.[x.label||x[".name"]]?.now))>0;
+ let selectorsOk=!length(active)||length(filter(active,x=>current?.[x.label||x[".name"]]))>0;
  if(rc==0 && cmd("forkop get_status")?.running && selectorsOk &&
     (api("getMe",{})?.ok||api("getMe",{})?.ok)){
-  reset();return "Изменения применены. Forkop работает.";
+  let checks=applyRouteReport(active,proxies()||current);
+  reset();return "Изменения применены. Forkop работает."+checks;
  }
  write(live,old);
  let ok=system("/etc/init.d/forkop reload on_config_change >/dev/null 2>&1")==0 && cmd("forkop get_status")?.running;
@@ -478,9 +480,9 @@ function latencyQuery(timeout){
  if(!url||!match(url,/^https?:\/\/[^[:space:]<>]+$/i)||length(url)>440)url="https://www.gstatic.com/generate_204";
  return "?url="+encode(url)+"&timeout="+timeout;
 }
-function latency(tag){
+function latency(tag,timeout){
  try{
-  let a=clash.request("GET","/proxies/"+encode(tag)+"/delay"+latencyQuery(6000),"");
+  let a=clash.request("GET","/proxies/"+encode(tag)+"/delay"+latencyQuery(timeout||6000),"");
   return parse(a.body)?.delay||0;
  }catch(e){return 0;}
 }
@@ -584,7 +586,7 @@ function panel(note,page){
 }
 function toggleDashboardFollow(page){
  if(!mid)return panel(null,page);
- dashboardFollow=dashboardFollow?.mid==mid?null:{mid,page,next:time()+20,until:time()+300};
+ dashboardFollow=dashboardFollow?.mid==mid?null:{mid,page,next:time()+8,until:time()+300};
  let result=panel(null,page);
  if(dashboardFollow&&result?.result?.message_id)dashboardFollow.mid=result.result.message_id;
  if(!result?.ok&&index(result?.description||"","message is not modified")<0)dashboardFollow=null;
@@ -600,7 +602,7 @@ function refreshDashboard(){
   if(!sent?.ok&&index(sent?.description||"","message is not modified")<0)dashboardFollow=null;
  }catch(e){dashboardFollow=null;}
  backgroundEdit=false;mid=oldMid;
- if(dashboardFollow)dashboardFollow.next=now+20;
+ if(dashboardFollow)dashboardFollow.next=time()+8;
 }
 function dashboardCheck(id,action){
  let sections=dashboardSections(),route=filter(sections,v=>v[".name"]==id)[0];
@@ -1011,6 +1013,13 @@ function saveControls(){
 function settingValue(value){
  return value=="1"?"Вкл.":value=="0"?"Выкл.":label(join(", ",listOf(value))||"по умолчанию",85);
 }
+function yacdLink(){
+ let c=uci.cursor();
+ if(c.get("forkop","settings","enable_yacd")!="1")return null;
+ let lan=cmd("ifstatus lan"),address=lan?.["ipv4-address"]?.[0]?.address;
+ if(!address||!require("core.ip").valid_ip(address))return null;
+ return {text:"Открыть YACD",url:"http://"+address+":"+require("singbox.constants").CLASH_API_CONTROLLER_PORT+"/ui/"};
+}
 function settingsCard(group,note){
  let c=cursor(),s=c.get_all("forkop","settings"),rows=[],lines=[];
  if(note)push(lines,note);
@@ -1024,6 +1033,7 @@ function settingsCard(group,note){
   }
   if(group=="dns")push(rows,[button("Маршрут DNS","dnsform:settings"),button("Статические записи","dnshosts")]);
   if(group=="net")push(rows,[button("Исключения устройств","netexclude")]);
+  if(group=="service"){let link=yacdLink();if(link)push(rows,[link]);}
   if(group=="updates")push(rows,[button("Маршрут загрузки списков","dlroute:lists"),button("Маршрут профилей WARP","dlroute:warp")]);
   push(rows,[button("‹ Настройки","settings")]);
  }else{
@@ -1283,8 +1293,8 @@ function clientScope(c,id,clientId){
  let client=c.get_all("forkop",clientId);
  return client?.[".type"]=="server_client"&&client.server==id?client:null;
 }
-function validClientName(c,id,name){
- return match(name,/^[a-zA-Z0-9_.-]{1,48}$/)&&!length(filter(childrenOfServer(c,id),x=>lc(x.name)==lc(name)));
+function validClientName(c,id,name,except){
+ return match(name,/^[a-zA-Z0-9_.-]{1,48}$/)&&!length(filter(childrenOfServer(c,id),x=>x[".name"]!=except&&lc(x.name)==lc(name)));
 }
 function clientList(id,note){
  let c=cursor(),s=c.get_all("forkop",id);
@@ -1303,8 +1313,70 @@ function clientCard(id,clientId){
  if(index(["wireguard","amneziawg"],server.protocol)>=0)push(rows,[button("QR-код профиля","clientqwg:"+ref)]);
  if(client.uuid||client.password)push(rows,[button("Показать данные подключения","clientshow:"+ref)]);
  if(length(clientLinks(server,client)))push(rows,[button("QR-коды подключения","clientqr:"+ref)]);
+ push(rows,[button("Изменить данные","clcfg:"+ref)]);
  push(rows,[button("Маршрутизация клиента","clientroute:"+ref)],[button("Удалить клиента","clientdel:"+ref)],[button("‹ Клиенты","vpnclients:"+id)]);
  return card("Клиент",client.name,rows);
+}
+let clientEditLabels={name:"Имя",uuid:"UUID",password:"Пароль",flow:"Режим VLESS"};
+function visionClientSupported(server){
+ return server?.protocol=="vless"&&index(["tls","reality"],server.security)>=0&&
+  index(["tcp","raw"],server.transport||"tcp")>=0&&server.multiplex_enabled!="1";
+}
+function clientEditFields(server){
+ let fields=require("singbox.servers").CLIENT_FIELDS[server?.protocol]||[];
+ return ["name",...filter(fields,f=>f=="uuid"||(f=="password"&&!(server.protocol=="mixed"&&server.mixed_auth_enabled=="0"))),
+  ...(server?.protocol=="vless"?["flow"]:[])];
+}
+function clientEdit(id,clientId,key,note){
+ let c=cursor(),client=clientScope(c,id,clientId),server=c.get_all("forkop",id),fields=clientEditFields(server);
+ if(!client)return clientList(id,"Клиент не найден.");
+ let ref=id+":"+clientId,rows=[],lines=[client.name];
+ if(note)push(lines,note);
+ if(key==null){
+  for(let f in fields)push(rows,[button(clientEditLabels[f],"clcfg:"+ref+":"+f)]);
+  push(rows,[button("‹ Клиент","client:"+ref)]);
+  return card("Данные клиента",join("\n",lines),rows);
+ }
+ if(index(fields,key)<0)return clientEdit(id,clientId);
+ if(key=="flow"){
+  let options=[button("Без режима","clflow:"+ref+":off")];
+  if(visionClientSupported(server))push(options,button("XTLS Vision","clflow:"+ref+":vision"));
+  else push(lines,"Для XTLS Vision нужны TCP, TLS или Reality и выключенный Multiplex.");
+  push(rows,options);
+  push(lines,"Сейчас · "+(client.flow||"без режима"));
+ }else{
+  editing={clientEdit:{id,clientId,key},until:time()+180};
+  push(lines,key=="password"?"Пришлите новый пароль. Бот удалит сообщение перед записью.":"Пришлите новое значение одним сообщением.");
+ }
+ push(rows,[button("‹ Данные клиента","clcfg:"+ref)]);
+ return card(clientEditLabels[key],join("\n",lines),rows);
+}
+function saveClientEdit(input,message,choice){
+ let id=input.id,clientId=input.clientId,key=input.key,c=cursor();
+ let client=clientScope(c,id,clientId),server=c.get_all("forkop",id);
+ if(message&&key=="password"&&mode=="run"&&!api("deleteMessage",{chat_id:owner,message_id:message.message_id})?.ok)
+  return clientEdit(id,clientId,null,"Удалите сообщение с паролем вручную. Черновик не изменён.");
+ if(!client||index(clientEditFields(server),key)<0)return clientList(id,"Поле недоступно.");
+ let value=key=="password"?(message?.text||""):trim(message?.text||""),valid=false;
+ if(key=="name")valid=validClientName(c,id,value,clientId);
+ if(key=="uuid")valid=!!match(value,/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+ if(key=="password"){
+  let bytes=server.protocol=="shadowsocks"?require("singbox.servers").SHADOWSOCKS_2022_KEY_BYTES[server.shadowsocks_method]:null;
+  valid=!!(value&&length(value)<=256&&!match(value,/[[:cntrl:]]/));
+  if(bytes){
+   let raw=valid&&match(value,/^[A-Za-z0-9+\/=]+$/)?b64dec(value):null;
+   valid=!!raw&&length(raw)==bytes&&b64enc(raw)==value;
+  }
+ }
+ if(key=="flow"){
+  valid=choice=="off"||(choice=="vision"&&visionClientSupported(server));
+  value=choice=="vision"?"xtls-rprx-vision":"";
+ }
+ if(!valid)return clientEdit(id,clientId,null,"Проверьте значение. Черновик не изменён.");
+ if(key=="flow"&&!value){if(client.flow!=null)c.delete("forkop",clientId,key);}
+ else if(!c.set("forkop",clientId,key,value))die("client edit");
+ if(!c.commit("forkop"))die("client edit commit");
+ return clientEdit(id,clientId,null,"Изменено в черновике.");
 }
 function newClient(id,name){
  let c=cursor(),s=c.get_all("forkop",id);
@@ -1510,7 +1582,13 @@ let vpnParams={
  up:{key:"hysteria2_up_mbps",label:"Скорость к клиенту, Мбит/с",kind:"speed"},
  down:{key:"hysteria2_down_mbps",label:"Скорость от клиента, Мбит/с",kind:"speed"},
  mask:{key:"hysteria2_masquerade",label:"Маскировка",kind:"url"},
- cc:{key:"tuic_congestion_control",label:"Управление перегрузкой",choices:["cubic","new_reno","bbr"]}
+ cc:{key:"tuic_congestion_control",label:"Управление перегрузкой",choices:["cubic","new_reno","bbr"]},
+ ssm:{key:"shadowsocks_method",label:"Метод Shadowsocks",choices:["aes-256-gcm","aes-128-gcm","chacha20-ietf-poly1305","2022-blake3-aes-256-gcm","2022-blake3-aes-128-gcm","2022-blake3-chacha20-poly1305"]},
+ ssk:{key:"shadowsocks_psk",label:"Ключ сервера Shadowsocks 2022",kind:"sskey",secret:true},
+ ma:{key:"mixed_auth_enabled",label:"Авторизация Mixed",choices:["1","0"]},
+ nn:{key:"naive_network",label:"Сеть NaiveProxy",choices:["tcp","udp","tcp_udp"]},
+ tn:{key:"trusttunnel_network",label:"Сеть TrustTunnel",choices:["tcp","udp","tcp_udp"]},
+ mt:{key:"mieru_transport",label:"Транспорт Mieru",choices:["TCP","UDP"]}
 };
 vpnParamIds=function(s){
  let ids=[];
@@ -1528,6 +1606,14 @@ vpnParamIds=function(s){
   if(s.hysteria2_obfs_type)push(ids,"pass");
  }
  if(s.protocol=="tuic")push(ids,"cc");
+ if(s.protocol=="mixed")push(ids,"ma");
+ if(s.protocol=="naive")push(ids,"nn");
+ if(s.protocol=="trusttunnel")push(ids,"tn");
+ if(s.protocol=="mieru")push(ids,"mt");
+ if(s.protocol=="shadowsocks"){
+  push(ids,"ssm");
+  if(require("singbox.servers").SHADOWSOCKS_2022_KEY_BYTES[s.shadowsocks_method])push(ids,"ssk");
+ }
  return ids;
 };
 function vpnParamCard(id,note){
@@ -1552,11 +1638,12 @@ function vpnParamPrompt(id,key){
   let format={cert:"PEM-сертификат или абсолютный путь к файлу на роутере.",
    key:"Закрытый ключ в PEM или абсолютный путь к файлу на роутере.",
    password:"Пароль обфускации. Бот удалит сообщение с паролем перед сохранением.",
+   sskey:"Вставьте ключ Base64 или сгенерируйте новый. Сообщение с ключом будет удалено перед записью.",
    speed:"Целое положительное число. Можно сбросить значение.",
    url:"URL HTTP, HTTPS или file:// к файлу на роутере."};
   push(notes,value?(f.secret||f.kind=="cert"?"Задано":"Сейчас · "+label(value,95)):"Не задано",format[f.kind]);
   editing={vpnParam:{id,key},until:time()+180};
-  if(key=="pass")push(rows,[button("Сгенерировать","vpnps:"+id+":"+key+":generate")]);
+  if(key=="pass"||key=="ssk")push(rows,[button("Сгенерировать","vpnps:"+id+":"+key+":generate")]);
   if(index(["up","down","mask"],key)>=0)push(rows,[button("Сбросить","vpnps:"+id+":"+key+":clear")]);
  }
  push(rows,[button("‹ Параметры VPN","vpnp:"+id)]);
@@ -1583,6 +1670,11 @@ function setVpnParam(id,key,choice,message){
   }
  }else if(choice=="clear"&&index(["up","down","mask"],key)>=0){
   value="";valid=true;
+ }else if(f.kind=="sskey"){
+  let bytes=require("singbox.servers").SHADOWSOCKS_2022_KEY_BYTES[s.shadowsocks_method];
+  if(choice=="generate")value=b64enc(serverRandom(bytes));
+  let raw=match(value,/^[A-Za-z0-9+\/=]+$/)?b64dec(value):null;
+  valid=!!raw&&length(raw)==bytes&&b64enc(raw)==value;
  }else if(choice=="generate"&&key=="pass"){
   value=base64Url(serverRandom(18));valid=length(value)>0;
  }else if(f.kind=="cert"||f.kind=="key"){
@@ -1598,6 +1690,8 @@ function setVpnParam(id,key,choice,message){
  if(message&&f.secret&&mode=="run"&&!api("deleteMessage",{chat_id:owner,message_id:message.message_id})?.ok)
   return vpnParamCard(id,"Telegram не удалил сообщение с секретом. Удалите его в чате. Черновик не изменён.");
  if(!valid)return vpnParamCard(id,"Значение не прошло проверку. Черновик не изменён.");
+ if(index(["nn","tn"],key)>=0&&value!="tcp"&&index(cmd("forkop get_core_features")?.tags||[],"with_quic")<0)
+  return vpnParamCard(id,"Установленное ядро не подтвердило поддержку QUIC.");
  if(length(value)){if(!c.set("forkop",id,f.key,value))die("vpn option");}
  else if(s[f.key]!=null)c.delete("forkop",id,f.key);
  if(key=="obfs"&&length(value)&&!s.hysteria2_obfs_password){
@@ -1605,7 +1699,8 @@ function setVpnParam(id,key,choice,message){
   if(!length(password)||!c.set("forkop",id,"hysteria2_obfs_password",password))die("obfuscation password");
  }
  if(!c.commit("forkop"))die("vpn option commit");
- return f.multiple?vpnParamPrompt(id,key):vpnParamCard(id,"Изменено в черновике.");
+ let note=key=="ssm"?"Метод изменён в черновике. Для Shadowsocks 2022 проверьте длину ключей сервера и клиентов перед применением.":"Изменено в черновике.";
+ return f.multiple?vpnParamPrompt(id,key):vpnParamCard(id,note);
 }
 function vpnOptions(id,section){
  let c=cursor(),s=c.get_all("forkop",id),rows=[];
@@ -1682,6 +1777,29 @@ function tunnelCard(id){
  return card("Туннель", "Адрес: "+join(", ",listOf(s.tunnel_address))+"\nМаршруты: "+(join(", ",listOf(s.tunnel_routes))||"—")+
   (s.protocol=="openvpn"?"\nТранспорт: "+(s.openvpn_network||"udp"):""),rows);
 }
+function tailscaleServerDetour(id,choice,note){
+ let c=cursor(),s=c.get_all("forkop",id);
+ if(s?.[".type"]!="server"||s.protocol!="tailscale")return vpnEditor(id);
+ let choices=filter(secList(c),v=>v.action=="connection"&&v.enabled!="0");
+ if(choice!=null){
+  if(choice!="direct"&&!length(filter(choices,v=>v[".name"]==choice)))
+   return tailscaleServerDetour(id,null,"Секция недоступна.");
+  if(!c.set("forkop",id,"tailscale_detour_enabled",choice=="direct"?"0":"1"))die("tailscale detour");
+  if(choice=="direct"){
+   if(s.tailscale_detour_section!=null)c.delete("forkop",id,"tailscale_detour_section");
+  }else if(!c.set("forkop",id,"tailscale_detour_section",choice))die("tailscale section");
+  if(!c.commit("forkop"))die("tailscale commit");
+  return tailscaleServerDetour(id,null,"Маршрут изменён в черновике.");
+ }
+ let active=s.tailscale_detour_enabled=="1"?s.tailscale_detour_section:null;
+ let rows=[[button((active?"":"✓ ")+"Напрямую","vpntd:"+id+":direct")]];
+ for(let v in choices){
+  let ref="vpntd:"+id+":"+v[".name"];
+  if(length(callbackPrefix+ref)<=64)push(rows,[button((active==v[".name"]?"✓ ":"")+label(v.label||v[".name"],46),ref)]);
+ }
+ push(rows,[button("‹ Tailscale","tailcfg:"+id)]);
+ return card("Сервер координации Tailscale",note||"Выберите маршрут подключения к серверу координации.",rows);
+}
 function tailscaleCard(id){
  let s=cursor().get_all("forkop",id);
  if(s?.protocol!="tailscale")return vpnEditor(id);
@@ -1689,6 +1807,7 @@ function tailscaleCard(id){
   "\nМаршруты: "+(join(", ",listOf(s.tailscale_advertise_routes))||"—"),[
   [button("Ключ авторизации","vpnspecial:"+id+":tailscale_auth_key"),button("Имя узла","vpnspecial:"+id+":tailscale_hostname")],
   [button("Объявляемые маршруты","vpnspecial:"+id+":tailscale_advertise_routes")],
+  [button("Маршрут к серверу координации","vpntd:"+id)],
   [button("Сервер управления","vpnspecial:"+id+":tailscale_control_url"),button(s.tailscale_ephemeral=="1"?"✓ Временный узел":"○ Временный узел","vpnswitch:"+id+":tailscale_ephemeral")],
   vpnReturn(id)]);
 }
@@ -2038,15 +2157,22 @@ function ruleRefName(x){
  let m=match(x,/^https?:\/\/([^\/?#]+)/i);
  return m?label(m[1],40):label(split(x,"/")[-1]||"Локальный файл",40);
 }
+let ruleModePicker=null;
 function ruleSetCard(c,v,note){
- let id=v[".name"],rows=[],lines=[];
+ let id=v[".name"],rows=[],lines=[],entries=[];
+ ruleModePicker={id,seq:""+seq,until:time()+180,entries};
  if(note)push(lines,note);
  for(let option in ["rule_set","rule_set_with_subnets"]){
   let subnet=option=="rule_set_with_subnets",refs=listOf(v[option]);
   for(let i=0;i<length(refs);i++){
    let x=refs[i],name=ruleRefName(x);
    push(lines,(subnet?"С подсетями: ":"")+name);
-   push(rows,[button("Убрать "+name,"rulesdel:"+id+":"+(subnet?"s":"r")+":"+i)]);
+   let row=[button("Убрать "+name,"rulesdel:"+id+":"+(subnet?"s":"r")+":"+i)];
+   if(v.action!="dns"){
+    push(row,button(subnet?"Без подсетей":"Включить подсети","rulesmode:"+seq+":"+length(entries)));
+    push(entries,{option,value:x});
+   }
+   push(rows,row);
   }
  }
  push(rows,[button("＋ Набор правил","rulesadd:"+id+":r")]);
@@ -2054,13 +2180,27 @@ function ruleSetCard(c,v,note){
  push(rows,[button("‹ Условия","cond:"+id)]);
  return card("Наборы правил",join("\n",lines)||"Наборы правил не добавлены.",rows);
 }
+function changeRuleMode(token,position){
+ let p=ruleModePicker,item=p?.seq==token&&time()<p.until&&match(position||"",/^[0-9]+$/)?p.entries[int(position)]:null;
+ if(!item)return sections("Список наборов устарел. Откройте его заново.");
+ let c=cursor(),v=c.get_all("forkop",p.id),to=item.option=="rule_set"?"rule_set_with_subnets":"rule_set";
+ if(v?.[".type"]!="section"||v.action=="dns")return sections();
+ let original=listOf(v[item.option]),remaining=filter(original,x=>x!=item.value),target=listOf(v[to]);
+ if(length(original)==length(remaining))return ruleSetCard(c,v,"Режим уже изменён. Проверьте набор.");
+ if(index(target,item.value)<0&&!c.set("forkop",p.id,to,[...target,item.value]))die("rule mode destination");
+ if(length(remaining)){if(!c.set("forkop",p.id,item.option,remaining))die("rule mode source");}
+ else c.delete("forkop",p.id,item.option);
+ if(!c.commit("forkop"))die("rule mode commit");
+ let next=cursor();return ruleSetCard(next,next.get_all("forkop",p.id),"Режим набора изменён в черновике.");
+}
 function addRuleReference(input,m){
  let c=cursor(),v=c.get_all("forkop",input.id);
  if(v?.[".type"]!="section")return sections();
  let value=trim(m.text||""),fail=t=>ruleSetCard(c,v,t);
  let local=match(value,/^\/[a-zA-Z0-9._\/-]+\.(json|srs|txt)$/)&&index(value,"..")<0&&fs.stat(value)?.type=="file";
- let remote=hostOf(value)&&match(value,/^https:\/\/[^[:space:]<>]+$/);
- if(!local&&!remote)return fail("Нужна ссылка HTTPS или абсолютный путь к существующему файлу .json, .srs или .txt на роутере.");
+ let remote=hostOf(replace(value,/^http:\/\//,"https://"))&&match(value,/^https?:\/\/[^[:space:]<>]+$/)&&
+  !match(split(value,/[?#]/)[0],/\.ya?ml$/i);
+ if(!local&&!remote)return fail("Нужна ссылка HTTP(S) или абсолютный путь к существующему файлу .json, .srs или .txt на роутере.");
  if(remote&&mode=="run"&&!api("deleteMessage",{chat_id:owner,message_id:m.message_id})?.ok)
   return fail("Не удалось удалить сообщение со ссылкой. Удалите его вручную. Набор не добавлен.");
  if(index([...listOf(v.rule_set),...listOf(v.rule_set_with_subnets)],value)>=0)return fail("Этот набор уже добавлен.");
@@ -2188,7 +2328,7 @@ function advancedSection(k,confirmed){
   if(op=="rulesets")return ruleSetCard(c,v);
   if(op=="rulesadd"){
    editing={ruleInput:{id,kind:arg},until:time()+180};
-   return card("Добавить набор правил","Пришлите ссылку HTTPS или абсолютный путь к файлу на роутере.",[[button("Отмена","rulesets:"+id)]]);
+   return card("Добавить набор правил","Пришлите ссылку HTTP(S) или абсолютный путь к файлу на роутере.",[[button("Отмена","rulesets:"+id)]]);
   }
   let key=arg=="s"?"rule_set_with_subnets":"rule_set",a=listOf(v[key]),i=int(parts[3]);
   if(!a[i])return ruleSetCard(c,v,"Запись не найдена.");
@@ -2235,7 +2375,7 @@ let monitorTerm="",monitorSource="",monitorRoute="",monitorFacet=null,closeJob=n
 let monitorSort={key:"time",descending:true},monitorFollow=null;
 let journalTerm="",observed={},recentClosed=[],connectionPick=null,logFollow=null;
 function ownerFile(name,body){
- if(!match(name,/^[a-zA-Z0-9._-]{1,60}$/)||!length(body)||length(body)>262144)return false;
+ if(!match(name,/^[a-zA-Z0-9._-]{1,60}$/)||!length(body)||length(body)>1024*1024)return false;
  if(mode=="test")return true;
  let path=tmp+"owner-document";
  let answer;
@@ -2304,13 +2444,19 @@ function matchingConnections(list,f,names){
   (!f.route||(v.route||"@unknown")==f.route)&&(!term||
   index(lc((v.address||"")+" "+(v.chain||"")+" "+sourceLabel(v.source,names)+" "+routeLabel(v.route)),term)>=0));
 }
+function connectionStarted(s){
+ let m=match(s||"",/^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?Z$/);
+ if(!m)return 0;
+ return timegm({year:int(m[1]),mon:int(m[2]),mday:int(m[3]),hour:int(m[4]),min:int(m[5]),sec:int(m[6])});
+}
 function connectionDescription(v,names){
  let m=v.metadata||{},address=m.host||m.destinationIP||"—";
  if(!match(address,/^[a-zA-Z0-9.:%_-]+$/))address="—";
  let chain=join(" → ",slice(v.chains||[],0,5));
  return {address,line:label(address,60)+" · "+(m.network||"—")+" · ↑ "+dashSize(v.upload)+" ↓ "+dashSize(v.download),
   chain,source:connectionSource(m),route:connectionRoute(v,names),upload:v.upload,download:v.download,
-  startedAt:match(v.start||"",/^[0-9]{4}-[0-9]{2}-[0-9]{2}T/)?v.start:""};
+  startedAt:match(v.start||"",/^[0-9]{4}-[0-9]{2}-[0-9]{2}T/)?v.start:"",
+  opened:connectionStarted(v.start),port:match(""+(m.destinationPort||""),/^[0-9]{1,5}$/)?m.destinationPort:null};
 }
 let monitorSortLabels={time:"Время",download:"Скачано",upload:"Отправлено"};
 function sortMonitorConnections(list,closed){
@@ -2334,12 +2480,12 @@ function observeConnections(all){
   unshift(recentClosed,{...prev,closed:t});
   changed=true;
  }
- let kept=slice(filter(recentClosed,item=>item.closed>=t-86400),0,100);
+ let kept=slice(filter(recentClosed,item=>item.closed>=t-86400),0,300);
  if(length(kept)!=length(recentClosed))changed=true;
  recentClosed=kept;
  if(changed&&mode=="run")write(historyFile,sprintf("%J",recentClosed));
  observed=now;
- historyNext=t+30;
+ historyNext=t+12;
 }
 function connectionPanel(input,closed,note){
  let all=currentConnections();
@@ -2347,7 +2493,7 @@ function connectionPanel(input,closed,note){
  let rows=[],lines=closed?[]:[traffic()],view=closed?"closed":"connections",f=monitorCriteria(),names=monitorDeviceNames();
  if(note)unshift(lines,note);
  if(!all)push(lines,"Ядро не вернуло активные соединения.");
- if(closed)push(lines,"До 100 закрытых соединений за сутки. Опрос примерно раз в 30 секунд.");
+ if(closed)push(lines,"До 300 закрытых соединений за сутки. Короткие соединения между опросами могут не попасть в историю.");
  let list=closed?recentClosed:all?values(observed):[];
  let found=sortMonitorConnections(matchingConnections(list,f,names),closed);
  if(f.source)push(lines,"Устройство · "+sourceLabel(f.source,names));
@@ -2406,7 +2552,9 @@ function connectionDetail(id,indexText){
  let item=pick.page[i],rows=[];
  if(!pick.closed)push(rows,[button("Закрыть соединение","connclose:"+id+":"+i)]);
  push(rows,[button("‹ Соединения",pick.closed?"closed:0":"connections:0")]);
- return card("Соединение",item.line+"\nУстройство · "+sourceLabel(item.source,monitorDeviceNames())+
+ let elapsed=item.opened?dashAge(max(0,(item.closed||time())-item.opened)):"нет данных";
+ return card("Соединение",item.line+"\nПорт назначения · "+(item.port||"—")+"\nДлительность · "+elapsed+
+  "\nУстройство · "+sourceLabel(item.source,monitorDeviceNames())+
   "\nМаршрут · "+routeLabel(item.route)+(item.chain?"\nЦепочка · "+label(item.chain,120):""),rows);
 }
 let diagnosticMask=require("diagnostics.mask");
@@ -2447,7 +2595,7 @@ function copyTextCard(title,note,body,rows){
  if(length(single)==1)unshift(rows,[{text:"Копировать",copy_text:{text:single[0]}}]);
  return send("<b>"+esc(title)+"</b>\n\n"+esc(note)+(body?"\n\n<pre>"+esc(body)+"</pre>":""),rows,true);
 }
-let logCopySnapshot=null;
+let logCopySnapshot=null,opsJournal;
 function copyJournal(level,ref,page){
  if(ref==null){
   let raw=nativeLogLines(),lines=selectLogLines(raw,level,journalTerm);
@@ -2463,11 +2611,19 @@ function copyJournal(level,ref,page){
  if(i>0)push(nav,button("‹ Назад",prefix+(i-1)));
  if(i+1<length(s.pages))push(nav,button("Далее ›",prefix+(i+1)));
  if(length(nav))push(rows,nav);
- push(rows,[button("Скачать выборку","logexport:"+level),button("‹ Логи","journal:"+level)]);
+ push(rows,[button("Скачать эту выборку","logcopyfile:"+level+":"+s.ref),button("‹ Логи","journal:"+level)]);
  return copyTextCard("Выборка журнала",
   "Страница "+(i+1)+" / "+length(s.pages)+". Скопируйте текст из блока сообщения.",s.pages[i],rows);
 }
-function opsJournal(level,note,page){
+function downloadLogSnapshot(level,ref){
+ let s=logCopySnapshot;
+ if(!s||s.level!=level||s.ref!=ref||time()>=s.until)return opsJournal(level,"Выборка устарела. Сформируйте её заново.");
+ let text=join("",s.pages),parts=length(text)<=1024*1024?[text]:telegramTextParts(text,130000),sent=0;
+ for(let i=0;i<length(parts);i++)
+  if(ownerFile("forkop-selection-"+(i+1)+".txt",parts[i]))sent++;else break;
+ return opsJournal(level,sent==length(parts)?"Выборка отправлена.":"Telegram принял файлов: "+sent+" из "+length(parts)+".");
+}
+opsJournal=function(level,note,page){
  let names={all:"Все",warn:"Предупреждения",error:"Ошибки"};
  if(!names[level])level="all";
  let following=logFollow?.mid==mid&&logFollow?.level==level&&time()<logFollow.until;
@@ -2489,7 +2645,7 @@ function opsJournal(level,note,page){
   [button("Обновить","journal:"+level),button(following?"Остановить автообновление":"Автообновление","log"+(following?"stop":"follow")+":"+level)],
   ...originalUrlRows,back());
  return card("Логи · "+names[level],join("\n",lines),rows);
-}
+};
 function sendLogFile(level,rawMode){
  let all=nativeLogLines();
  if(all==null)return opsJournal(level,"Журнал недоступен.");
@@ -2513,9 +2669,12 @@ function updateLogFollow(){
  if(!logFollow||time()<logFollow.next)return;
  let current=logFollow,previous=mid;
  mid=current.mid;
- if(time()>=current.until){logFollow=null;opsJournal(current.level,"Автообновление завершено.");}
- else {current.next=time()+28;opsJournal(current.level);}
- mid=previous;
+ backgroundEdit=true;
+ try{
+  if(time()>=current.until){logFollow=null;opsJournal(current.level,"Автообновление завершено.");}
+  else {current.next=time()+5;opsJournal(current.level);}
+ }catch(e){logFollow=null;}
+ backgroundEdit=false;mid=previous;
 }
 let nativeInstaller=require("service.installer"),componentFollow=null;
 function installerStatus(){
@@ -2572,7 +2731,8 @@ function componentOutput(id,page,note){
   let following=!!(mid&&componentFollow?.mid==mid);
   push(rows,[button(following?"Остановить просмотр":"Следить за выводом","compfollow:"+id)]);
   if(!job.stop_requested){
-   if(job.interactive)push(rows,[button("Да · y","compinput:"+id+":yes"),button("Нет · n","compinput:"+id+":no"),button("Enter","compinput:"+id+":enter")]);
+   if(job.interactive)push(rows,[button("Да · y","compinput:"+id+":yes"),button("Нет · n","compinput:"+id+":no"),button("Enter","compinput:"+id+":enter")],
+    [button("Ввести ответ","comptext:"+id),button("Tab","compinput:"+id+":tab"),button("Backspace","compinput:"+id+":erase")]);
    push(rows,[button("Остановить установщик","compstop:"+id,"danger")]);
   }
  }
@@ -2609,7 +2769,7 @@ function askInstallerAction(action,note){
  return result;
 }
 function componentAction(op,id,arg){
- let input={yes:"y\n",no:"n\n",enter:"\n"};
+ let input={yes:"y\n",no:"n\n",enter:"\n",tab:"\t",erase:chr(127)};
  if(op=="componentremove"){
   if(id==null)return componentRemoveCard();
   if(index(["keep","purge"],id)<0)return componentRemoveCard();
@@ -2631,24 +2791,76 @@ function componentAction(op,id,arg){
  }
  if(op=="compstop"&&!job.stop_requested)return askInstallerAction({supportAction:"installerStop",id},
   "Запросить остановку текущей операции установщика Forkop? Штатный установщик обработает запрос на ближайшем допустимом этапе.");
+ if(op=="comptext"&&job.interactive&&!job.stop_requested){
+  editing={installerInput:id,until:time()+90};
+  return card("Ответ установщику","Пришлите один ответ на текущий вопрос установщика. Бот передаст его с Enter.",[[button("Отмена","compout:"+id)]]);
+ }
  if(op=="compinput"&&job.interactive&&!job.stop_requested&&input[arg]){
   let result=mode=="run"?installerRpc("input",id,input[arg]):null;
   return componentOutput(id,null,result?.accepted?"Ответ передан установщику.":"Установщик не подтвердил приём ответа.");
  }
  return componentOutput(id);
 }
+function submitInstallerText(id,value){
+ let job=installerStatus();
+ if(!sameInstaller(job,id)||!job?.running||!job.interactive||job.stop_requested)
+  return componentJobCard("Операция завершилась, сменилась или перестала принимать ввод.");
+ if(!length(trim(value))||length(value)>900||match(value,/[[:cntrl:]]/))
+  return componentOutput(id,null,"Нужна одна строка до 900 байт.");
+ let result=mode=="run"?installerRpc("input",id,value+"\n"):null;
+ return componentOutput(id,null,result?.accepted?"Ответ передан установщику.":"Установщик не подтвердил приём ответа.");
+}
 let diagnosticsSnapshot=null;
 function diagnosticCapture(){
- return {at:time(),system:cmd("forkop get_system_info"),service:cmd("forkop check_service"),
-  dns:cmd("forkop check_dns"),traffic:cmd("forkop check_traffic"),servers:cmd("forkop check_servers"),routes:activeRoutes(proxies())};
+ let service=cmd("forkop check_service"),p=service?.running?proxies():null;
+ let routes=map(dashboardSections(),v=>{
+  let name=v.label||v[".name"],entry=p?.[name],selected=entry?.now,nested=p?.[selected]?.now;
+  return {name,selected,nested,tag:selected||name,
+   result:!service?.running?"Forkop остановлен":!p?"Clash API недоступен":!entry?"Секция отсутствует в ядре":null};
+ });
+ return {at:time(),system:cmd("forkop get_system_info"),service,
+  dns:cmd("forkop check_dns"),traffic:cmd("forkop check_traffic"),servers:cmd("forkop check_servers"),routes};
+}
+applyRouteReport=function(sections,runtime){
+ if(!length(sections))return "";
+ let results=[];
+ for(let v in sections){
+  let name=v.label||v[".name"],entry=runtime?.[name];
+  let delay=entry?latency(entry.now||name,1200):0;
+  push(results,label(name,48)+" · "+(!entry?"нет в ядре":delay?delay+" мс":"проба не ответила"));
+ }
+ return "\n\nПроверка каждой секции\n"+join("\n",results);
+};
+function routeDiagnosticLine(r){
+ let nodeText=r.selected?"\n"+routeCaption(r,100):"";
+ return label(r.name,50)+nodeText+"\n"+(r.result||"Проверка не запускалась");
+}
+function checkRoutePage(d,page,recheck){
+ let rows=[],nav=[],size=4,count=length(d.routes),indexPage=min(max(0,int(page||0)),max(0,int((count-1)/size)));
+ let batch=slice(d.routes,indexPage*size,indexPage*size+size);
+ for(let r in batch){
+  if(!r.result||(recheck&&r.checked)){
+   let response=null;
+   try{response=clash.request("GET","/proxies/"+encode(r.tag)+"/delay"+latencyQuery(1500),"");}catch(e){}
+   let delay=parse(response?.body||"")?.delay;
+   r.result=response?.status==200&&delay>0?delay+" мс":response?.status==504?"Узел не ответил вовремя":
+    response?.status==404?"Узел отсутствует в ядре":response?.status==503?"Проверка узла завершилась ошибкой":"Clash API не вернул результат";
+   r.checked=true;
+  }
+ }
+ if(indexPage>0)push(nav,button("‹ Назад","diagroute:"+(indexPage-1)));
+ if((indexPage+1)*size<count)push(nav,button("Далее ›","diagroute:"+(indexPage+1)));
+ if(length(nav))push(rows,nav);
+ if(count)push(rows,[button("Проверить страницу снова","diagroute:"+indexPage+":retry")]);
+ push(rows,[button("‹ Сводка","diagdetail:summary")],[button("Запустить новую диагностику","diagnostics")]);
+ return card("Диагностика · Секции",join("\n\n",map(batch,routeDiagnosticLine))||"Нет включённых секций Connection.",rows);
 }
 let diagnosticSections={service:"Служба",dns:"DNS",traffic:"Трафик",routes:"Секции",servers:"VPN-серверы"};
 function detailText(d,key){
  if(!d)return "Запустите проверку.";
  let a=d[key],rows=[];
  if(key=="routes"){
-  for(let r in a||[])push(rows,label(r.name,50)+"\n"+routeCaption(r,100));
-  return join("\n\n",rows)||"Активных секций с доступным селектором нет.";
+  return join("\n\n",map(a||[],routeDiagnosticLine))||"Нет включённых секций Connection.";
  }
  if(!a)return "Проверка недоступна.";
  if(key=="service"){
@@ -2704,6 +2916,7 @@ function detailText(d,key){
 function detailedDiagnostics(key,refresh){
  if(refresh||!diagnosticsSnapshot||time()-diagnosticsSnapshot.at>180)diagnosticsSnapshot=diagnosticCapture();
  let d=diagnosticsSnapshot,rows=[];
+ if(key=="routes")return checkRoutePage(d,0,false);
  if(diagnosticSections[key]){
   push(rows,[button("‹ Сводка","diagdetail:summary")],[button("Запустить проверку","diagnostics")]);
   return card("Диагностика · "+diagnosticSections[key],detailText(d,key),rows);
@@ -2715,7 +2928,7 @@ function detailedDiagnostics(key,refresh){
   [button("‹ Статус","status")],back());
  let text="Forkop · "+(d.service?.running?"работает":d.service?"остановлен":"нет ответа")+
   "\nОсновной DNS · "+(d.dns?.main?.answered?"ответил":"нет ответа")+
-  "\nАктивных секций · "+length(d.routes||[])+"\nВключённых VPN-серверов · "+length(d.servers?.items||[]);
+  "\nВключённых секций Connection · "+length(d.routes||[])+"\nВключённых VPN-серверов · "+length(d.servers?.items||[]);
  return card("Диагностика",text,rows);
 }
 function sendDiagnosticReport(){
@@ -2882,7 +3095,7 @@ function supportOperations(op,id,arg){
  if(op=="logexport")return sendLogFile(id,false);
  if(op=="lograw")return ask({supportAction:"rawlog"},"Отправить оригинал журнала в этот личный чат? В нём могут быть адреса, ссылки и ключи.");
  if(op=="logfollow"&&mid){
-  logFollow={mid,level:id,next:time()+25,until:time()+300};
+  logFollow={mid,level:id,next:time()+5,until:time()+300};
   return opsJournal(id);
  }
  if(op=="logstop"){logFollow=null;return opsJournal(id);}
@@ -3718,7 +3931,7 @@ function openAdvancedField(id,key){
  push(rows,[button("Очистить в черновике","tadvclear:"+id+":"+key)],[button("‹ Дополнительно","tadvanced:"+id)]);
  return card(f[0],note,rows);
 }
-let configUploadLimit=262144;
+let configUploadLimit=1024*1024;
 let configTypeLabels={
  settings:"Общие настройки",section:"Секции",server:"VPN-серверы",server_client:"Клиенты",
  subscription_url:"Подписки",connection_link:"URI подключения",section_interface:"Интерфейсы",
@@ -3764,7 +3977,7 @@ function prepareConfigImport(raw){
  try{
   write(file,raw);
   let liveModel=migration.read_file(live).model,loaded=migration.read_file(file).model;
-  if(!liveModel||!loaded||length(loaded.sections)>700||length(filter(loaded.sections,v=>v[".type"]=="settings"&&v[".name"]=="settings"))!=1||
+  if(!liveModel||!loaded||length(filter(loaded.sections,v=>v[".type"]=="settings"&&v[".name"]=="settings"))!=1||
      length(filter(loaded.sections,v=>v[".type"]=="settings"))!=1)
    die("schema");
   let decision=migration.decide(loaded);
@@ -3795,7 +4008,7 @@ function prepareConfigImport(raw){
 function importConfigMessage(m){
  let labelName=m.document?.file_name||"";
  if(!match(labelName,/^(forkop|[A-Za-z0-9._ -]{1,120}\.(conf|uci))$/i))
-  return backupPanel("Пришлите файл forkop, .conf или .uci размером до 256 КиБ.");
+  return backupPanel("Пришлите файл forkop, .conf или .uci размером до 1 МиБ.");
  let raw=telegramDocument(m.document,configUploadLimit);
  if(!raw)return backupPanel("Не удалось скачать файл. Проверьте размер и попробуйте ещё раз.");
  if(!api("deleteMessage",{chat_id:owner,message_id:m.message_id})?.ok)
@@ -4482,9 +4695,22 @@ function handle(u){
   if(match(action,/^(netexclude|netexinput|netexdev|dlroute|dlset|dlreseturl)(:|$)/))return networkSettingsAction(action);
   if(action=="cfgkeyclear")return setConfig("yacd_secret_key",null,"clear");
   if(match(action,/^(secdevices|secdevicepick|secdevicetext):/))return sectionDeviceAction(action);
-  if(match(action,/^(compout|compfollow|compstop|compinput|componentremove)(:|$)/)){
+  if(match(action,/^(compout|compfollow|compstop|compinput|comptext|componentremove)(:|$)/)){
    let p=split(action,":");return componentAction(p[0],p[1],p[2]);
   }
+  if(match(action,/^(clcfg|clflow):/)){
+   let p=split(action,":");
+   if(p[0]=="clflow")return saveClientEdit({id:p[1],clientId:p[2],key:"flow"},null,p[3]);
+   return clientEdit(p[1],p[2],p[3]);
+  }
+  if(match(action,/^diagroute:[0-9]+(:retry)?$/)){
+   let p=split(action,":");
+   if(!diagnosticsSnapshot||time()-diagnosticsSnapshot.at>180)diagnosticsSnapshot=diagnosticCapture();
+   return checkRoutePage(diagnosticsSnapshot,p[1],p[2]=="retry");
+  }
+  if(match(action,/^vpntd:/)){let p=split(action,":");return tailscaleServerDetour(p[1],p[2]);}
+  if(match(action,/^rulesmode:/)){let p=split(action,":");return changeRuleMode(p[1],p[2]);}
+  if(match(action,/^logcopyfile:/)){let p=split(action,":");return downloadLogSnapshot(p[1],p[2]);}
   if(match(action,/^logcopy:/)){let p=split(action,":");return copyJournal(p[1],p[2],p[3]);}
   if(match(action,/^dfollow:[0-9]+$/))return toggleDashboardFollow(split(action,":")[1]);
   if(match(action,/^(vpnp|vpnps|clientqr|clientqwg):/)){
@@ -4499,7 +4725,7 @@ function handle(u){
    return ask({exportJob:true},"Отправить действующую конфигурацию в этот чат? Файл содержит ключи, пароли и ссылки подписок, если они настроены.");
   if(action=="configupload"){
    editing={configImport:true,until:time()+180};
-   return card("Импорт Forkop","Пришлите файл forkop, .conf или .uci до 256 КиБ. Бот попробует удалить сообщение с файлом и покажет предпросмотр без секретных значений.",[[button("Отмена","configbackup")],back()]);
+   return card("Импорт Forkop","Пришлите файл forkop, .conf или .uci до 1 МиБ. Бот попробует удалить сообщение с файлом и покажет предпросмотр без секретных значений.",[[button("Отмена","configbackup")],back()]);
   }
   if(match(action,/^(dnsform|dnshosts|dnsclear|dnstext|dnsmode|dnsroute|dnsdirect)(:|$)/)){
    let p=split(action,":");return dnsFormAction(p[0],p[1],p[2]);
@@ -4537,6 +4763,12 @@ function handle(u){
  if(fieldInput?.routeField=="sub"&&time()<=fieldInput.until&&
     (match(text,/^\/[^\/]+\/.+$/)||localSubscriptionPath(text)))
   return saveRoute(fieldInput,u.message);
+ if(fieldInput?.installerInput&&time()<=fieldInput.until&&text&&!isBotCommand)
+  return submitInstallerText(fieldInput.installerInput,text);
+ if(fieldInput?.ruleInput&&time()<=fieldInput.until&&text&&!isBotCommand)
+  return addRuleReference(fieldInput.ruleInput,u.message);
+ if(fieldInput?.clientEdit&&time()<=fieldInput.until&&text&&!isBotCommand)
+  return saveClientEdit(fieldInput.clientEdit,u.message);
  if(fieldInput?.configImport&&time()<=fieldInput.until){
   if(u.message?.document)return importConfigMessage(u.message);
   if(!match(text,/^\//))return backupPanel("Для импорта отправьте файл как документ.");
@@ -4556,7 +4788,6 @@ function handle(u){
   if(fieldInput.nativeTunnelInput)return setNativeTunnelField(fieldInput.nativeTunnelInput,u.message);
   if(fieldInput.routeExtra)return setRouteExtra(fieldInput.routeExtra,u.message);
   if(fieldInput.jsonInput)return saveJson(fieldInput.jsonInput,u.message);
-  if(fieldInput.ruleInput)return addRuleReference(fieldInput.ruleInput,u.message);
   if(fieldInput.groupInput)return setGroupField(fieldInput.groupInput,trim(text));
   if(fieldInput.specialId)return setSpecial(fieldInput.specialId,fieldInput.specialKey,trim(text),u.message.message_id);
   if(fieldInput.clientServer)return newClient(fieldInput.clientServer,trim(text));
@@ -4773,6 +5004,11 @@ if(mode=="test"){
  pressSetting("componentjob");
  if(pending)die("installer stop cancellation");
  pressSetting("compinput:"+fixtureRun.id+":yes");
+ pressSetting("comptext:"+fixtureRun.id);
+ if(editing?.installerInput!=fixtureRun.id)die("installer text prompt");
+ typeSetting("full");
+ if(editing)die("installer text state");
+ pressSetting("logcopyfile:all:old-fixture");
  mid=null;
  fs.unlink(nativeInstaller.paths.output);
  nativeInstaller.paths.output=installerOutputPath;installerStatus=originalInstallerStatus;
@@ -4953,6 +5189,37 @@ if(mode=="test"){
  performVpn({vpnAction:"vpndel",id:testServer});
  if(cursor().get("forkop",testServer)||cursor().get("forkop","cl_tg902"))die("server deletion");
  reset();print("VPN DRAFT OK\n");
+ seq=1900;newVpn(cursor(),"vless");
+ seq=1901;newClient("srv_tg1900","fixture_client");
+ pressSetting("clcfg:srv_tg1900:cl_tg1901:name");typeSetting("edited_client");
+ pressSetting("clcfg:srv_tg1900:cl_tg1901:uuid");typeSetting("00000000-0000-4000-8000-000000000001");
+ pressSetting("clflow:srv_tg1900:cl_tg1901:vision");
+ if(cursor().get("forkop","cl_tg1901","flow"))die("invalid Vision support");
+ setVpn("srv_tg1900","security","tls");
+ pressSetting("clflow:srv_tg1900:cl_tg1901:vision");
+ let clientEdited=cursor().get_all("forkop","cl_tg1901");
+ if(clientEdited.name!="edited_client"||clientEdited.uuid!="00000000-0000-4000-8000-000000000001"||
+    clientEdited.flow!="xtls-rprx-vision")die("client credentials edit");
+ pressSetting("clflow:srv_tg1900:cl_tg1901:off");
+ if(cursor().get("forkop","cl_tg1901","flow")!=null)die("clear Vision");
+ let routeFixture={routes:[{name:"Available",result:"25 мс",checked:true},{name:"Missing",result:"Секция отсутствует в ядре"}]};
+ checkRoutePage(routeFixture,0,false);
+ if(index(detailText(routeFixture,"routes"),"25 мс")<0||index(detailText(routeFixture,"routes"),"Missing")<0)die("route diagnostics report");
+ let report=applyRouteReport([{label:"Fixture A"},{label:"Fixture B"}],{});
+ if(index(report,"Fixture A · нет в ядре")<0||index(report,"Fixture B · нет в ядре")<0)
+  die("all sections after apply");
+ seq=1902;newVpn(cursor(),"shadowsocks");
+ pressSetting("vpnps:srv_tg1902:ssm:3");pressSetting("vpnps:srv_tg1902:ssk:generate");
+ let ss=cursor().get_all("forkop","srv_tg1902");
+ if(ss.shadowsocks_method!="2022-blake3-aes-256-gcm"||length(b64dec(ss.shadowsocks_psk||""))!=32)die("Shadowsocks 2022 settings");
+ seq=1903;newVpn(cursor(),"mixed");pressSetting("vpnps:srv_tg1903:ma:1");
+ if(cursor().get("forkop","srv_tg1903","mixed_auth_enabled")!="0")die("Mixed authentication option");
+ seq=1904;newVpn(cursor(),"tailscale");pressSetting("vpntd:srv_tg1904:"+originalSection);
+ let ts=cursor().get_all("forkop","srv_tg1904");
+ if(ts.tailscale_detour_enabled!="1"||ts.tailscale_detour_section!=originalSection)die("Tailscale server detour");
+ pressSetting("vpntd:srv_tg1904:direct");
+ if(cursor().get("forkop","srv_tg1904","tailscale_detour_section")!=null)die("Tailscale direct");
+ reset();print("VPN CLIENT EDIT + ROUTE DIAGNOSTICS + SERVER OPTIONS OK\n");
  seq=910;newVpn(cursor(),"hysteria2");
  let hyId="srv_tg910";
  pressSetting("vpnps:"+hyId+":cert:0");
@@ -5058,6 +5325,15 @@ if(mode=="test"){
  if(!cursor().get("forkop",id,"rule_set_with_subnets"))die("rule set");
  advancedSection("rulesdel:"+id+":s:0",true);
  if(cursor().get("forkop",id,"rule_set_with_subnets"))die("rule delete");
+ let localRule=work+"rule-path-fixture.json",previousSeq=seq;
+ write(localRule,'{"version":3,"rules":[]}');
+ pressSetting("rulesadd:"+id+":r");typeSetting(localRule);
+ if(index(listOf(cursor().get("forkop",id,"rule_set")),localRule)<0)die("local rule callback");
+ let modeIndex=index(map(ruleModePicker.entries,e=>e.value),localRule);
+ if(modeIndex<0)die("local rule mode picker");
+ pressSetting("rulesmode:"+ruleModePicker.seq+":"+modeIndex);
+ if(index(listOf(cursor().get("forkop",id,"rule_set_with_subnets")),localRule)<0)die("enable rule subnets");
+ fs.unlink(localRule);seq=previousSeq;
  print("GROUPS + RULE SETS OK\n");
  saveJson({id,kind:"o"},{text:'{"type":"direct","tag":"test-json-out"}'});
  if(!cursor().get("forkop",id,"outbound_jsons"))die("json outbound");
@@ -5109,7 +5385,7 @@ while(true){
   if(pending&&time()>pending.until)pending=null;
   if(awaiting&&time()>awaiting.until)awaiting=null;
   let busy=dashboardJob&&dashboardJob.index<length(dashboardJob.routes)||closeJob&&closeJob.index<length(closeJob.ids);
-  let now=time(),nextRefresh=min(now+18,monitorFollow?.next??(now+18),componentFollow?.next??(now+18),dashboardFollow?.next??(now+18));
+  let now=time(),nextRefresh=min(now+18,historyNext>now?historyNext:now+18,monitorFollow?.next??(now+18),componentFollow?.next??(now+18),dashboardFollow?.next??(now+18),logFollow?.next??(now+18));
   let pollTimeout=busy?1:max(1,nextRefresh-now);
   let res=api("getUpdates",{offset,timeout:pollTimeout,limit:10,allowed_updates:["message","callback_query"]});
   if(!res?.ok){if(res?.error_code==409)exit(10);system("sleep 8");continue;}
@@ -5127,7 +5403,7 @@ while(true){
   advanceDashboardJob();
   advanceCloseJob();
   if(time()>=historyNext){
-   historyNext=time()+30;
+   historyNext=time()+12;
    observeConnections(currentConnections());
   }
   if(time()>=next){next=time()+45;reportBoot();monitor();}
