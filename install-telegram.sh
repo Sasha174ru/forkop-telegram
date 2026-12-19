@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-release=2.0.0-telegram.3
-sha256=4ddf087cf5c8ef2780dfc2a60f509b8dbd1dbf8215c7ccd24058de57dfd4db4b
+release=2.0.0-telegram.4
+sha256=85848fc72fcf13d410e35d67903e9316b07c33dd8ce58efecfd4db949a12de64
 name="forkop-$release"
 url="https://github.com/Sasha174ru/forkop-telegram/releases/download/$release/$name.tar.gz"
 check=0

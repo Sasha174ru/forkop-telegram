@@ -7,6 +7,7 @@ let botUsername="";
 let deviceName=substr(replace(trim(fs.readfile("/proc/sys/kernel/hostname")||"OpenWrt"),/[[:cntrl:]]/g,""),0,48)||"OpenWrt";
 let lanAddress=null;
 let pending=null, offset=0, started=time(), alertState="", failures=0,mid=null,backgroundEdit=false;
+let applySubscription;
 function parse(raw){try{return json(raw);}catch(e){return null;}}
 function cmd(c){
  let f=fs.popen(c+" 2>/dev/null","r");
@@ -47,9 +48,39 @@ function allowed(u){
  return !!(owner!="" && m?.chat?.type=="private" && from && !from.is_bot &&
   ""+from.id==owner && ""+m.chat.id==owner && (!q || m.from?.is_bot));
 }
+function awaitTelegram(persistent,request,pause){
+ let me,hook;
+ for(let trial=0;persistent||trial<5;trial++){
+  if(!me?.ok)me=request("getMe",{});
+  if(me?.ok&&(!me.result?.is_bot||!match(me.result?.username||"",/^[A-Za-z0-9_]+$/)))return null;
+  if(index([401,403,404],me?.error_code)>=0)return null;
+  if(!hook?.ok)hook=request("getWebhookInfo",{});
+  if(hook?.ok&&hook.result?.url!="")return null;
+  if(index([401,403,404],hook?.error_code)>=0)return null;
+  if(me?.ok&&hook?.ok)return me;
+  pause();
+ }
+ return null;
+}
 let callbackPrefix="s1:";
+let callbackInstance=trim(fs.readfile("/proc/sys/kernel/random/uuid")||""),
+ callbackCounter=0,callbackRefs={},callbackSlots=[];
+function encodeCallback(action){
+ let data=callbackPrefix+action;
+ if(length(data)<=64)return data;
+ let key="@"+callbackInstance+"_"+(++callbackCounter),slot=callbackCounter%2048;
+ if(callbackSlots[slot])delete callbackRefs[callbackSlots[slot]];
+ callbackSlots[slot]=key;
+ callbackRefs[key]=action;
+ return callbackPrefix+key;
+}
+function decodeCallback(data){
+ if(substr(data,0,length(callbackPrefix))!=callbackPrefix)return null;
+ let action=substr(data,length(callbackPrefix));
+ return substr(action,0,1)=="@"?callbackRefs[action]:action;
+}
 function button(t,d,style){
- let result={text:t,callback_data:callbackPrefix+d};
+ let result={text:t,callback_data:encodeCallback(d)};
  if(style)result.style=style;
  return result;
 }
@@ -177,12 +208,12 @@ function write(path,data){
 function initDraft(){
  if(!fs.stat(work))fs.mkdir(work,0700);
  if(!fs.stat(work+"delta"))fs.mkdir(work+"delta",0700);
- if(!fs.stat(draft)){
- let raw=fs.readfile(live);
-  if(fs.stat(saved) && fs.readfile(saved+".base")==raw){write(draft,fs.readfile(saved));}
-  else write(draft,raw);
-  write(base,raw);
- }
+ let raw=fs.readfile(live),current=fs.readfile(draft),previous=fs.readfile(base);
+ if(!raw)die("live config unavailable");
+ if(current&&(current!=previous||previous==raw))return;
+ let prior=fs.readfile(saved+".base")==raw?fs.readfile(saved):null;
+ write(draft,prior||raw);
+ write(base,raw);
 }
 function cursor(){
  initDraft();let c=uci.cursor(work,work+"delta");
@@ -192,6 +223,11 @@ function items(c,kind){
  let r=[];c.foreach("forkop",kind,function(v){push(r,v);});return r;
 }
 function secList(c){return items(c,"section");}
+function draftNotice(){
+ if(fs.readfile(base)!=fs.readfile(live))
+  return "Конфигурация изменилась в LuCI или вне бота. Черновик сохранён, его применение заблокировано.";
+ return fs.readfile(base)!=fs.readfile(draft)?"Есть изменения в черновике.":null;
+}
 function reset(){for(let file in [draft,base,saved,saved+".base"])fs.unlink(file);}
 function saveDraft(){write(saved,fs.readfile(draft));write(saved+".base",fs.readfile(base));}
 let applyRouteReport;
@@ -218,7 +254,8 @@ function applyDraft(){
 function sections(note){
  let c=cursor(),all=secList(c),rows=[];
  let lines=[note||"Правила маршрутизации проверяются сверху вниз."];
- if(fs.readfile(base)!=fs.readfile(draft))push(lines,"Есть изменения в черновике.");
+ let notice=draftNotice();
+ if(notice)push(lines,notice);
  if(!length(all))push(lines,"Секций пока нет.");
  for(let i=0;i<length(all);i++){
   let v=all[i],id=v[".name"],enabled=v.enabled!="0";
@@ -272,6 +309,8 @@ function editor(c,v,op,page,note){
  let rows=[[button((route?"● ":"")+"Маршрут","edit:"+id),button((route?"":"● ")+"Условия","cond:"+id)]];
  let lines=[route?"Маршрут":"Условия"];
  if(note)push(lines,note);
+ let notice=draftNotice();
+ if(notice)push(lines,notice);
  if(route){
   let children=function(t){return filter(items(c,t),x=>x.section==id);};
   push(lines,"\n"+(v.enabled=="0"?"⚪ Выключено":"🟢 Включено"),"Имя секции: "+(v.label||id),"Действие: "+(v.action=="connection"?"Connection · VPN":actionName(v.action)));
@@ -315,7 +354,6 @@ function editor(c,v,op,page,note){
   push(rows,[button("Наборы правил · "+ruleCount,"rulesets:"+id)]);
  }
  if(fs.readfile(base)!=fs.readfile(draft)){
-  push(lines,"\nЕсть изменения в черновике.");
   if(op!="builtin")push(rows,[button("Сохранить","save"),button("Сброс","reset")],[button("Сохранить и применить","apply")]);
  }
  push(rows,[button("Все секции","allsec"),button("Главное меню","menu")]);
@@ -328,7 +366,7 @@ function inputCondition(v,f){
  let rows=[];
  if(v[f])push(rows,[button("Очистить в черновике","clearfield:"+id+":"+f)]);
  push(rows,[button("Отмена","cond:"+id)]);
- return card(fields[f], "Сейчас: "+(join(", ",listOf(v[f]))||"не задано")+"\n\nПришлите новый список через пробел или по строкам в течение 3 минут. Он заменит это поле в черновике.\nПример: "+(dest?"example.org regex:^api[.]example[.]org$":f=="ports"?"80 443 8000-8100":"192.0.2.25"),rows);
+ return card(fields[f], "Сейчас: "+(join(", ",listOf(v[f]))||"не задано")+"\n\nПришлите новый список через пробел или по строкам в течение 3 минут. Он заменит это поле в черновике.\nПример: "+(dest?"example.org regex:^api[.]example[.]org$":f=="ports"?"80 443 8000-8100":"192.168.1.25"),rows);
 }
 function setField(id,f,text,clear,devicePage){
  let c=cursor(),v=filter(secList(c),x=>x[".name"]==id)[0];
@@ -664,6 +702,7 @@ function switchTo(groupName,tag){
 }
 function perform(action){
  if(mode!="run")return;
+ if(action.subscription)return applySubscription(action);
  if(action.refresh){
   if(action.refresh=="subupdate")return refreshAll();
   let answer=clash.request("PUT","/providers/rules","");
@@ -725,21 +764,53 @@ function subscriptions(note){
  push(rows,[button("Обновить подписки","subsync")],[button("‹ Дашборд","dashboard")],back());
  return card("🔑 Подписки",join("\n",lines),rows);
 }
-function inputLink(id){
+let subscriptionTargets=null, inputLink;
+function subscriptionSections(c){
+ return filter(secList(c),v=>v.action=="connection"&&v.enabled!="0");
+}
+function subscriptionTargetPage(token,page){
+ let c=cursor(),targets=subscriptionSections(c),offset=int(page||0)*8;
+ if(token&&(!subscriptionTargets||subscriptionTargets.token!=token||
+    subscriptionTargets.until<time()||subscriptionTargets.config!=fs.readfile(draft)))
+  return subscriptions("Список секций изменился. Откройте его заново.");
+ if(!length(targets))return subscriptions("Включите секцию подключения перед добавлением подписки.");
+ if(length(targets)==1)return inputLink(null,targets[0][".name"]);
+ if(offset<0||offset>=length(targets))offset=0;
+ let key=""+seq;
+ subscriptionTargets={token:key,until:time()+180,config:fs.readfile(draft),ids:map(targets,v=>v[".name"])};
+ let rows=[],nav=[];
+ for(let i=offset;i<min(length(targets),offset+8);i++)
+  push(rows,[button(label(targets[i].label||targets[i][".name"],40),"subpick:"+key+":"+i)]);
+ if(offset>0)push(nav,button("‹ Назад","subpage:"+key+":"+(offset/8-1)));
+ if(offset+8<length(targets))push(nav,button("Далее ›","subpage:"+key+":"+(offset/8+1)));
+ if(length(nav))push(rows,nav);
+ push(rows,[button("Отмена","subs")]);
+ return card("Добавить подписку","Выберите секцию подключения.",rows);
+}
+function pickSubscriptionTarget(token,indexText){
+ let snapshot=subscriptionTargets;
+ subscriptionTargets=null;
+ let id=snapshot?.ids?.[int(indexText)];
+ if(!snapshot||snapshot.token!=token||snapshot.until<time()||!id||
+    snapshot.config!=fs.readfile(draft))
+  return subscriptions("Список секций изменился. Откройте его заново.");
+ return inputLink(null,id);
+}
+inputLink=function(id,targetId){
  let c=cursor(),sub=id?c.get_all("forkop",id):null;
  if(id&&sub?.[".type"]!="subscription_url")return subscriptions("Подписка не найдена.");
  if(fs.readfile(live)!=fs.readfile(base)||fs.readfile(base)!=fs.readfile(draft))
   return sections("Сначала примените или сбросьте черновик секций.");
- let choices=filter(secList(c),v=>v.action=="connection"&&v.enabled!="0");
- let target=id?sub.section:choices[0]?.[".name"];
- if(!target)return subscriptions("Не найдена секция подключения.");
- let sectionName=c.get("forkop",target,"label")||target;
- awaiting={id,target,until:time()+180};
+ let selected=id?sub.section:targetId;
+ let target=filter(subscriptionSections(c),v=>v[".name"]==selected)[0];
+ if(!target)return subscriptions("Выбранная секция подключения отсутствует или отключена.");
+ targetId=target[".name"];
+ awaiting={id,target:targetId,until:time()+180};
  return card(id?"🔑 Заменить ключ":"🔑 Добавить подписку",
-  (id?"Замена для "+label(sub.tag):"Новая подписка в "+sectionName)+
+  (id?"Замена для "+label(sub.tag):"Новая подписка в "+label(target.label||targetId))+
   "\n\nПришлите полную ссылку https:// отдельным сообщением в течение 3 минут.\n\nСсылка пройдёт через Telegram. Бот попробует удалить её из чата. До подтверждения ничего не изменится.",
   [[button("Отмена","subs")]]);
-}
+};
 function hostOf(url){
  if(length(url)>2048||match(url,/[[:space:][:cntrl:]<>"'\\]/))return null;
  let m=match(url,/^https:\/\/([a-zA-Z0-9.-]+)(:[0-9]{1,5})?\/[^#]+(#.*)?$/);
@@ -787,7 +858,7 @@ function setSubscription(c,a){
  }
  return c.set("forkop",id,"url",a.url)&&c.commit("forkop");
 }
-function applySubscription(a){
+applySubscription=function(a){
  if(mode!="run")return;
  let c=cursor(),orig=fs.readfile(live),name=c.get("forkop",a.target,"label");
  if(!name||orig!=fs.readfile(base)||orig!=fs.readfile(draft)||system("test -z \"$(uci changes forkop)\"")!=0)
@@ -824,7 +895,7 @@ function applySubscription(a){
  fs.unlink(draft);fs.unlink(base);
  if(ok){fs.unlink(saved);fs.unlink(saved+".base");}
  return subscriptions(ok?"Подписка проверена и применена.":restored?"Проверка не прошла. Прежние настройки восстановлены.":"Не удалось применить подписку. Проверьте состояние Forkop.");
-}
+};
 function rebootRouter(){
  if(mode!="run"||!mid)return;
  let boot=trim(fs.readfile("/proc/sys/kernel/random/boot_id")||"");
@@ -835,7 +906,7 @@ function rebootRouter(){
    return card("Перезагрузка отменена","Настройки Forkop изменились вне бота. Проверьте черновик перед перезагрузкой.",[[button("Секции","sections"),button("Статус","status")],back()]);
   saveDraft();
  }
- let res=card("⏳ Перезагрузка","Роутер перезагружается. После запуска бот обновит это сообщение.",[]);
+ let res=card("⏳ Перезагрузка","Роутер уходит на перезагрузку. После запуска бот обновит это сообщение.",[]);
  if(!res?.ok)return;
  mid=res.result?.message_id||mid;
  write(ticket,sprintf("%J",{boot,mid,seq}));
@@ -973,6 +1044,17 @@ function saveRoute(input,message){
  return editor(cursor(),v,"edit",0,"Поле изменено в черновике.");
 }
 
+function serverRandom(bytes){
+ let f=fs.open("/dev/urandom","r"),raw=f?.read(bytes);
+ f?.close();
+ if(length(raw||"")!=bytes)die("random");
+ return raw;
+}
+function randomHex(bytes){
+ let raw=serverRandom(bytes),value="";
+ for(let i=0;i<bytes;i++)value+=sprintf("%02x",ord(raw,i));
+ return value;
+}
 let configFields={
  dns_server:{group:"dns",label:"DNS-серверы",kind:"dns"},
  bootstrap_dns_server:{group:"dns",label:"Bootstrap DNS",kind:"dns"},
@@ -1023,6 +1105,8 @@ function yacdLink(){
 function settingsCard(group,note){
  let c=cursor(),s=c.get_all("forkop","settings"),rows=[],lines=[];
  if(note)push(lines,note);
+ let notice=draftNotice();
+ if(notice)push(lines,notice);
  if(configGroups[group]){
   for(let key,f in configFields){
    if(f.group!=group)continue;
@@ -1039,6 +1123,7 @@ function settingsCard(group,note){
  }else{
   push(lines,"Выберите группу параметров.");
   for(let key,text in configGroups)push(rows,[button(text,"cfg:"+key)]);
+  push(rows,[button("Подписки","subs")]);
  }
  push(rows,...saveControls(),...originalUrlRows,back());
  return card("⚙️ Настройки"+(configGroups[group]?" · "+configGroups[group]:""),join("\n",lines),rows);
@@ -1055,6 +1140,7 @@ function settingPrompt(key){
  }
  if(f.kind=="yacd_key"){
   editing={configKey:key,until:time()+180};
+  push(rows,[button("Сгенерировать","cfgkeygen")]);
   if(value)push(rows,[button("Очистить ключ в черновике","cfgkeyclear")]);
   push(rows,[button("‹ Служба","cfg:service")]);
   return card(f.label,(value?"Ключ задан.":"Ключ не задан.")+
@@ -1079,6 +1165,7 @@ function setConfig(key,text,choice,messageId){
  let value=text,valid=false;
  if(f.kind=="yacd_key"){
   if(choice=="clear"){value="";valid=true;}
+  else if(choice=="generate"){value=randomHex(16);valid=true;}
   else{
    if(mode=="run"&&(!messageId||!api("deleteMessage",{chat_id:owner,message_id:messageId})?.ok))
     return settingsCard(f.group,"Telegram не удалил сообщение с ключом. Удалите его в чате. Черновик не изменён.");
@@ -1147,7 +1234,10 @@ let managedProtocols={
  trojan:"Trojan",hysteria2:"Hysteria2",tuic:"TUIC",anytls:"AnyTLS",
  wireguard:"WireGuard",amneziawg:"AmneziaWG",openvpn:"OpenVPN",tailscale:"Tailscale",json_inbound:"JSON-вход",mieru:"Mieru",naive:"NaiveProxy",trusttunnel:"TrustTunnel"
 };
+let vpnServerDomains=["www.microsoft.com","www.apple.com","swdist.apple.com","www.samsung.com",
+ "www.nvidia.com","www.amd.com","www.tesla.com","dl.google.com","www.bing.com","www.wolframalpha.com"];
 let vpnTextFields={
+ reality_short_id:"Short ID",
  label:"Имя сервера",listen:"Адрес прослушивания",listen_port:"Порт",
  public_host:"Публичный адрес",tls_server_name:"SNI",
  tls_certificate:"Путь к сертификату",tls_key:"Путь к ключу",transport_path:"Путь транспорта",transport_host:"Хост транспорта",transport_service_name:"Имя службы gRPC"
@@ -1176,7 +1266,8 @@ function vpnEditor(id,note){
  if(s?.[".type"]!="server")return vpnCard("Сервер не найден.");
  let protocol=s.protocol,managed=managedProtocols[protocol]!=null,rows=[],lines=[];
  if(note)push(lines,note,"");
- if(fs.readfile(base)!=fs.readfile(draft))push(lines,"Есть изменения в черновике.");
+ let notice=draftNotice();
+ if(notice)push(lines,notice);
  push(lines,"Протокол: "+(managedProtocols[protocol]||protocol||"—"),s.enabled=="0"?"○ Выключен":"✓ Включён");
  if(protocol=="tailscale"){
   push(lines,"Узел: "+(s.tailscale_hostname||"по умолчанию"));
@@ -1269,6 +1360,9 @@ function setVpn(id,key,value){
  }else if(key=="label"){
   if(!length(value)||length(value)>64||match(value,/[[:cntrl:]\/]/)||length(filter(items(c,"server"),v=>v[".name"]!=id&&v.label==value)))
    return fail("Введите уникальное имя без косой черты, длиной до 64 байт.");
+ }else if(key=="reality_short_id"){
+  if(s.security!="reality"||!match(value,/^([0-9a-fA-F]{2}){1,8}$/))return fail("Введите до 16 шестнадцатеричных символов чётной длины.");
+  value=[lc(value)];
  }else if(key=="listen"){
   if(!require("core.ip").valid_ip(value))return fail("Введите IPv4 или IPv6.");
  }else if(key=="public_host"||key=="tls_server_name"||key=="transport_host"){
@@ -1282,12 +1376,6 @@ function setVpn(id,key,value){
  }else if(index(["open_firewall","routing_mode","routing_section","security","transport","transport_xhttp_mode"],key)<0)return fail("Поле недоступно.");
  if(!c.set("forkop",id,key,value)||!c.commit("forkop"))die("vpn");
  return vpnEditor(id,"Изменено в черновике.");
-}
-function serverRandom(bytes){
- let f=fs.open("/dev/urandom","r"),raw=f?.read(bytes);
- f?.close();
- if(length(raw||"")!=bytes)die("random");
- return raw;
 }
 function clientScope(c,id,clientId){
  let client=c.get_all("forkop",clientId);
@@ -1347,9 +1435,18 @@ function clientEdit(id,clientId,key,note){
  }else{
   editing={clientEdit:{id,clientId,key},until:time()+180};
   push(lines,key=="password"?"Пришлите новый пароль. Бот удалит сообщение перед записью.":"Пришлите новое значение одним сообщением.");
+  push(rows,[button("Сгенерировать","clgen:"+ref+":"+key)]);
  }
  push(rows,[button("‹ Данные клиента","clcfg:"+ref)]);
  return card(clientEditLabels[key],join("\n",lines),rows);
+}
+function clientCredential(server,field){
+ if(field=="uuid")return trim(fs.readfile("/proc/sys/kernel/random/uuid")||"");
+ if(field=="password"){
+  let bytes=server.protocol=="shadowsocks"?require("singbox.servers").SHADOWSOCKS_2022_KEY_BYTES[server.shadowsocks_method]:null;
+  return bytes?b64enc(serverRandom(bytes)):randomHex(16);
+ }
+ return "";
 }
 function saveClientEdit(input,message,choice){
  let id=input.id,clientId=input.clientId,key=input.key,c=cursor();
@@ -1358,6 +1455,13 @@ function saveClientEdit(input,message,choice){
   return clientEdit(id,clientId,null,"Удалите сообщение с паролем вручную. Черновик не изменён.");
  if(!client||index(clientEditFields(server),key)<0)return clientList(id,"Поле недоступно.");
  let value=key=="password"?(message?.text||""):trim(message?.text||""),valid=false;
+ if(choice=="generate"){
+  if(key=="name"){
+   for(let i=1;i<=21;i++)if(validClientName(c,id,"client-"+i,clientId)&&client.name!="client-"+i){
+    value="client-"+i;break;
+   }
+  }else value=clientCredential(server,key);
+ }
  if(key=="name")valid=validClientName(c,id,value,clientId);
  if(key=="uuid")valid=!!match(value,/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
  if(key=="password"){
@@ -1385,9 +1489,7 @@ function newClient(id,name){
  let child="cl_tg"+seq,fieldMap=require("singbox.servers").CLIENT_FIELDS[s.protocol];
  if(c.get("forkop",child)||!c.set("forkop",child,"server_client")||!c.set("forkop",child,"server",id)||!c.set("forkop",child,"name",name))die("client");
  for(let field in (isTunnel(s)?[]:fieldMap)){
-  let bytes=s.protocol=="shadowsocks"?require("singbox.servers").SHADOWSOCKS_2022_KEY_BYTES[s.shadowsocks_method]:null;
-  let value=field=="uuid"?trim(fs.readfile("/proc/sys/kernel/random/uuid")||""):
-    field=="password"?(bytes?b64enc(serverRandom(bytes)):replace(trim(fs.readfile("/proc/sys/kernel/random/uuid")||""),/-/g,"")):"";
+  let value=clientCredential(s,field);
   if(!value||!c.set("forkop",child,field,value))die("client credentials");
  }
  if(!c.commit("forkop"))die("client commit");
@@ -1710,7 +1812,7 @@ function vpnOptions(id,section){
   for(let mode in (modes[s.protocol]||["tls"]))push(rows,[button((s.security==mode?"✓ ":"")+mode,"vpnsec:"+id+":"+mode)]);
   if(s.security=="tls"||s.security=="reality")push(rows,[button("SNI","vpntext:"+id+":tls_server_name")]);
   if(s.security=="tls")push(rows,[button("TLS и параметры протокола","vpnp:"+id)]);
-  if(s.security=="reality")push(rows,[button("Создать пару ключей","vpnkeys:"+id)]);
+  if(s.security=="reality")push(rows,[button("Создать пару ключей","vpnkeys:"+id),button("Short ID","vpntext:"+id+":reality_short_id")]);
  }else if(section=="transport"){
   for(let mode in ["tcp","ws","grpc","http","httpupgrade","xhttp"])
    push(rows,[button((s.transport==mode?"✓ ":"")+mode,"vpntrans:"+id+":"+mode)]);
@@ -1795,7 +1897,7 @@ function tailscaleServerDetour(id,choice,note){
  let rows=[[button((active?"":"✓ ")+"Напрямую","vpntd:"+id+":direct")]];
  for(let v in choices){
   let ref="vpntd:"+id+":"+v[".name"];
-  if(length(callbackPrefix+ref)<=64)push(rows,[button((active==v[".name"]?"✓ ":"")+label(v.label||v[".name"],46),ref)]);
+  push(rows,[button((active==v[".name"]?"✓ ":"")+label(v.label||v[".name"],46),ref)]);
  }
  push(rows,[button("‹ Tailscale","tailcfg:"+id)]);
  return card("Сервер координации Tailscale",note||"Выберите маршрут подключения к серверу координации.",rows);
@@ -1975,6 +2077,20 @@ function extraView(action){
   return card("Добавить сервер","Выберите протокол. Новый сервер будет выключен до настройки.",rows);
  }
  if(op=="vpncreate")return newVpn(cursor(),id);
+ if(op=="vpnauto"){
+  let c=cursor(),s=c.get_all("forkop",id),key=parts[2];
+  if(s?.[".type"]!="server")return vpnCard();
+  if(key=="listen_port"&&managedProtocols[s.protocol]&&index(["tailscale","json_inbound"],s.protocol)<0){
+   let port=freeServerPort(c);
+   return port?setVpn(id,key,port):vpnEditor(id,"Свободный порт не найден.");
+  }
+  if(key=="tls_server_name"&&index(["tls","reality"],s.security)>=0){
+   let domains=filter(vpnServerDomains,v=>v!=s.tls_server_name);
+   return setVpn(id,key,domains[ord(serverRandom(1),0)%length(domains)]);
+  }
+  if(key=="reality_short_id"&&s.security=="reality")return setVpn(id,key,randomHex(4));
+  return vpnEditor(id);
+ }
  if(op=="vpntext"||op=="vpnname"||op=="vpnport"){
   let server=cursor().get_all("forkop",id);
   if(server?.[".type"]!="server")return vpnCard();
@@ -1982,7 +2098,10 @@ function extraView(action){
   if(!vpnTextFields[key])return vpnEditor(id);
   editing={vpnId:id,vpnKey:key,until:time()+180};
   let current=index(["tls_certificate","tls_key"],key)>=0?(server[key]?"задано":"не задано"):(server[key]||"—");
-  return card(vpnTextFields[key],"Сейчас: "+current+"\nПришлите новое значение.",[vpnReturn(id)]);
+  let rows=[],auto={listen_port:"Подобрать свободный порт",tls_server_name:"Подобрать домен",reality_short_id:"Сгенерировать"};
+  if(auto[key])push(rows,[button(auto[key],"vpnauto:"+id+":"+key)]);
+  push(rows,vpnReturn(id));
+  return card(vpnTextFields[key],"Сейчас: "+current+"\nПришлите новое значение.",rows);
  }
  if(op=="vpnclients")return clientList(id);
  if(op=="client")return clientCard(id,parts[2]);
@@ -2003,7 +2122,7 @@ function extraView(action){
    push(rows,[button(pair[1],"clientmode:"+ref+":"+pair[0])]);
   for(let sec in slice(filter(secList(c),v=>v.enabled!="0"&&v.action=="connection"),0,12)){
    let callback="clientmode:"+ref+":section:"+sec[".name"];
-   if(length(callbackPrefix+callback)<=64)push(rows,[button("Через "+label(sec.label),callback)]);
+   push(rows,[button("Через "+label(sec.label),callback)]);
   }
   push(rows,[button("‹ Клиент","client:"+ref)]);
   return card("Маршрутизация клиента","Сейчас: "+(client.routing_override=="1"?client.routing_mode:"как на сервере"),rows);
@@ -2090,7 +2209,8 @@ function extraView(action){
   return card("📡 Статус",status()+"\nАвтозапуск: "+(svc?.enabled?"включён":"выключен"),[
    [button("🔎 Диагностика","diagnostics"),button("DNS","dns")],
    [button("Маршрутизация","routes"),button("↻ Обновить","status")],
-   [button(svc?.running?"Остановить Forkop":"Запустить Forkop",svc?.running?"service:stop":"service:start"),button("Перезапустить Forkop","service:restart")],
+   [button(svc?.running?"Остановить Forkop":"Запустить Forkop",svc?.running?"service:stop":"service:start")],
+   [button("Перезапустить Forkop","service:restart")],
    [button("Перечитать настройки","service:reload")],
    [button(svc?.enabled?"Выключить автозапуск":"Включить автозапуск",svc?.enabled?"service:disable":"service:enable")],
    [button("⏻ Перезагрузить роутер","rebootAsk","danger")],...originalUrlRows,back()]);
@@ -3391,20 +3511,21 @@ let tunnelTitles={wireguard:"WireGuard",amneziawg:"AmneziaWG",warp:"WARP",tailsc
 let tunnelFields={
  wireguard:["name","address","private_key","mtu","listen_port"],
  amneziawg:["name","address","private_key","mtu","listen_port","amnezia_options"],
- warp:["name","warp_address","warp_port","warp_keepalive","warp_profile_license_key"],
+ warp:["name","warp_profile_id","warp_profile_auth_token","warp_profile_private_key","warp_profile_license_key","warp_address","warp_port","warp_keepalive"],
  tailscale:["name","tailscale_hostname","tailscale_auth_key","tailscale_exit_node","tailscale_control_url"],
  "openvpn-client":["name","server","server_port","network","username","password","ca","cert","key"],
  openconnect:["name","server","username","password","flavor","auth_group","ca","cert","key"]
 };
 let tunnelLabels={
  name:"Имя",address:"Адреса / CIDR",private_key:"Закрытый ключ",mtu:"MTU",listen_port:"Локальный порт",amnezia_options:"Параметры AmneziaWG",
- warp_address:"Сервер WARP",warp_port:"Порт WARP",warp_keepalive:"Keepalive",warp_profile_license_key:"Лицензия WARP",
+ warp_address:"Сервер WARP",warp_port:"Порт WARP",warp_keepalive:"Keepalive",warp_profile_id:"ID профиля WARP",
+ warp_profile_auth_token:"Токен WARP",warp_profile_private_key:"Закрытый ключ WARP",warp_profile_license_key:"Лицензия WARP",
  tailscale_hostname:"Имя узла",tailscale_auth_key:"Ключ Tailscale",tailscale_exit_node:"Выходной узел",tailscale_control_url:"Сервер управления",
  server:"Сервер",server_port:"Порт",network:"Транспорт",username:"Логин",password:"Пароль",flavor:"Вариант OpenConnect",auth_group:"Группа доступа",
  ca:"Сертификат центра",cert:"Сертификат клиента",key:"Ключ клиента",port:"Порт пира",public_key:"Открытый ключ",
  pre_shared_key:"Общий ключ",allowed_ips:"AllowedIPs",persistent_keepalive_interval:"Keepalive"
 };
-let tunnelSecrets=["private_key","warp_profile_license_key","tailscale_auth_key","password","ca","cert","key","pre_shared_key","amnezia_options"];
+let tunnelSecrets=["private_key","warp_profile_auth_token","warp_profile_private_key","warp_profile_license_key","tailscale_auth_key","password","ca","cert","key","pre_shared_key","amnezia_options"];
 let peerFields=["address","port","public_key","pre_shared_key","allowed_ips","persistent_keepalive_interval"];
 function nativeTunnel(c,id){
  let t=c.get_all("forkop",id),s=t?.section?c.get_all("forkop",t.section):null;
@@ -3422,17 +3543,26 @@ function tunnelHome(c,id){
  push(rows,[button("＋ Туннель","ntnew:"+id)],[button("JSON и импорт WireGuard","jsonlist:"+id+":e")],[button("‹ Маршрут","edit:"+id)]);
  return card("Туннели","Выберите раздел настроек.",rows);
 }
+function nativeTunnelFields(t){
+ let kind=t.kind||"wireguard",fields=tunnelFields[kind]||[];
+ if(kind=="openvpn-client"&&parse(t.endpoint_json||"")?.mode=="static_key")
+  return filter(fields,k=>index(["username","password","ca","cert","key"],k)<0);
+ return fields;
+}
+function routerMaterialPath(value){
+ return match(value||"",/^\/[^[:space:][:cntrl:]]+$/)&&index(value,"..")<0&&fs.stat(value)?.type=="file";
+}
 function nativeTunnelView(c,id,peer,note){
  let t=peer?tunnelPeer(c,id):nativeTunnel(c,id);
  if(!t)return sections("Туннель или пир не найден.");
  let kind=t.kind||"wireguard",e=parse(t.endpoint_json||"")||{},rows=[],lines=[];
  if(note)push(lines,note,"");
- for(let key in (peer?peerFields:tunnelFields[kind]||[])){
+ for(let key in (peer?peerFields:nativeTunnelFields(t))){
   let path=key=="ca"?(kind=="openconnect"?"certificate_authority":"certificate"):key=="cert"?"client_certificate":key=="key"?"client_key":"";
-  let value=path?e.tls?.[path]:t[key]??e[key];
+  let value=path?(e.tls?.[path]||e.tls?.[path+"_path"]):t[key]??e[key];
   push(lines,tunnelLabels[key]+": "+(index(tunnelSecrets,key)>=0?(value?"задано":"—"):label(join(", ",listOf(value))||"—",43)));
   let ref=(peer?"npfield:":"ntfield:")+id+":"+key;
-  if(length(callbackPrefix+ref)<=64)push(rows,[button(tunnelLabels[key],ref)]);
+  push(rows,[button(tunnelLabels[key],ref)]);
  }
  if(peer)push(rows,[button("Удалить пир","npdel:"+id)],[button("‹ Туннель","ntedit:"+t.tunnel)]);
  else{
@@ -3457,14 +3587,14 @@ function nativeTunnelView(c,id,peer,note){
 }
 function setNativeTunnelField(input,m){
  let c=cursor(),id=input.id,k=input.key,p=input.peer,t=p?tunnelPeer(c,id):nativeTunnel(c,id),text=trim(m.text||"");
- if(!t||index(p?peerFields:tunnelFields[t.kind||"wireguard"]||[],k)<0)return sections();
+ if(!t||index(p?peerFields:nativeTunnelFields(t),k)<0)return sections();
  let fail=msg=>nativeTunnelView(c,id,p,msg),kind=t.kind||"wireguard",val=text;
  if(index(tunnelSecrets,k)>=0&&mode=="run"&&!api("deleteMessage",{chat_id:owner,message_id:m.message_id})?.ok)
   return fail("Telegram не удалил сообщение. Изменения не сохранены.");
  if(k=="amnezia_options")return fail(setAwg(c,t,text)?"Изменено в черновике.":"Проверьте параметры AmneziaWG.");
  let valid=length(text)>0&&length(text)<=3900;
  if(k=="address"&&!p||k=="allowed_ips"){val=validateCidrs(text);valid=!!val;}
- else if(index(["private_key","public_key","pre_shared_key"],k)>=0)valid=!!match(text,/^[A-Za-z0-9+\/]{43}=$/)&&length(b64dec(text)||"")==32;
+ else if(index(["private_key","public_key","pre_shared_key","warp_profile_private_key"],k)>=0)valid=!!match(text,/^[A-Za-z0-9+\/]{43}=$/)&&length(b64dec(text)||"")==32;
  else if(index(["port","mtu","listen_port","warp_port","server_port"],k)>=0){
   valid=!!match(text,/^[0-9]{1,5}$/)&&int(text)>=(k=="mtu"?576:1)&&int(text)<=65535;
   if(k=="server_port")val=int(text);
@@ -3473,7 +3603,13 @@ function setNativeTunnelField(input,m){
  else if(k=="tailscale_control_url")valid=!!hostOf(text+"/");
  else if(k=="tailscale_auth_key")valid=!!match(text,/^tskey-auth-[a-zA-Z0-9_-]{10,180}$/);
  else if(index(["warp_keepalive","persistent_keepalive_interval"],k)>=0)valid=!!match(text,/^[0-9]{1,5}(-[0-9]{1,5})?$/);
- else if(index(["ca","cert","key"],k)>=0)valid=!!match(text,/^-----BEGIN (CERTIFICATE|(?:EC |RSA )?PRIVATE KEY)-----\n[\s\S]+?\n-----END (CERTIFICATE|(?:EC |RSA )?PRIVATE KEY)-----$/);
+ else if(index(["ca","cert","key"],k)>=0){
+  val=replace(text,/\r/g,"");
+  valid=routerMaterialPath(val)||vpnTlsMaterial(val,k=="key"?"key":"cert")||
+   (kind=="openconnect"&&k=="key"&&!!match(val,/^-----BEGIN ENCRYPTED PRIVATE KEY-----\n[A-Za-z0-9+\/=\n]+\n-----END ENCRYPTED PRIVATE KEY-----$/));
+ }
+ else if(k=="warp_profile_id"||k=="warp_profile_auth_token"||k=="warp_profile_license_key")
+  valid=length(text)>0&&length(text)<=3900&&!match(text,/[[:space:][:cntrl:]]/);
  else if(k=="server"&&kind=="openconnect"){
   val=replace(text,/^https:\/\//i,"");
   let host=match(val,/^(\[[A-Za-z0-9:]+\]|[A-Za-z0-9.-]+)(:([0-9]{1,5}))?(\/[A-Za-z0-9._~\/-]*)?$/);
@@ -3487,8 +3623,8 @@ function setNativeTunnelField(input,m){
   if(index(["ca","cert","key"],k)>=0){
    e.tls??={};
    let key=k=="ca"?(kind=="openconnect"?"certificate_authority":"certificate"):k=="cert"?"client_certificate":"client_key";
-   e.tls[key]=split(val,"\n");
-   delete e.tls[key+"_path"];
+   if(routerMaterialPath(val)){e.tls[key+"_path"]=val;delete e.tls[key];}
+   else{e.tls[key]=split(val,"\n");delete e.tls[key+"_path"];}
   }else{
    e[k]=val;
    if(k=="server"&&kind=="openvpn-client")delete e.servers;
@@ -3523,7 +3659,7 @@ function nativeTunnelAction(op,id,arg,confirmed){
  if(peer?!p:!t)return sections("Запись не найдена.");
  if(op=="ntedit"||op=="npedit")return nativeTunnelView(c,id,peer);
  if(op=="ntfield"||op=="npfield"){
-  if(index(peer?peerFields:tunnelFields[t.kind||"wireguard"]||[],arg)<0)return sections();
+  if(index(peer?peerFields:nativeTunnelFields(t),arg)<0)return sections();
   editing={nativeTunnelInput:{id,key:arg,peer},until:time()+180};
   let message=arg=="amnezia_options"?"Пришлите параметры ключ=значение, по одному на строку.":"Пришлите новое значение.";
   if(index(tunnelSecrets,arg)>=0)message+=" Бот попробует удалить сообщение с данными.";
@@ -3628,15 +3764,32 @@ function ovpnFingerprint(s){
 function ovpnPem(lines,pattern){
  return !!(length(lines||[])&&match(lines[0],pattern)&&match(lines[-1],/^-----END .+-----$/));
 }
+function ovpnStaticKey(lines){
+ let body=join("",slice(lines,1,length(lines)-1));
+ return ovpnPem(lines,/^-----BEGIN OpenVPN Static key V1-----$/)&&
+  lines[-1]=="-----END OpenVPN Static key V1-----"&&
+  length(body)==512&&!!match(body,/^[0-9a-fA-F]+$/);
+}
+function ipv4MaskLength(value){
+ let bytes=iptoarr(value||"");
+ if(length(bytes||[])!=4)return -1;
+ let count=0,zero=false;
+ for(let b in bytes)for(let bit=7;bit>=0;bit--){
+  if(b&(1<<bit)){if(zero)return -1;count++;}
+  else zero=true;
+ }
+ return count;
+}
 function parseOvpn(raw){
  if(!length(raw)||length(raw)>ovpnLimit||match(replace(raw,/[\t\r\n]/g,""),/[[:cntrl:]]/))return {error:"Файл пуст или не является текстовым профилем OpenVPN."};
  if(substr(raw,0,3)==chr(239)+chr(187)+chr(191))raw=substr(raw,3);
  let lines=split(raw,"\n"),blocks={},remotes=[],pendingMaterials={},ignored={},active=null;
  let endpoint={type:"openvpn-client",network:"udp",tls:{remote_certificate_tls:"server"}};
- let tls=endpoint.tls,wrap=null,keyDirection=null,login=false,port="1194",oldCipher=null;
+ let tls=endpoint.tls,wrap=null,keyDirection=null,login=false,port="1194",oldCipher=null,
+  staticAddresses=[],staticPeer=null,staticPeer6=null,serverPurpose=false;
  let safeLocal=["client","tls-client","nobind","persist-key","persist-tun","verb","mute","resolv-retry","auth-nocache","explicit-exit-notify",
   "ignore-unknown-option","block-outside-dns","persist-remote-ip","connect-retry","connect-retry-max","connect-timeout","script-security","setenv","sndbuf","rcvbuf"];
- let kinds=["ca","cert","key","extra-certs","tls-auth","tls-crypt","tls-crypt-v2","auth-user-pass","peer-fingerprint"];
+ let kinds=["ca","cert","key","extra-certs","tls-auth","tls-crypt","tls-crypt-v2","secret","auth-user-pass","peer-fingerprint"];
  for(let i=0;i<length(lines);i++){
   let line=trim(lines[i]),at=i+1;
   let error=message=>({error:message+" Строка "+at+"."});
@@ -3670,22 +3823,35 @@ function parseOvpn(raw){
    if(!match(arg,/^[0-9]{1,5}$/)||int(arg)<1||int(arg)>65535)return error("Проверьте порт.");
    port=arg;
   }else if(name=="remote-random")endpoint.remote_random=true;
-  else if(index(["ca","cert","key","extra-certs","tls-auth","tls-crypt","tls-crypt-v2","auth-user-pass"],name)>=0){
+  else if(index(["ca","cert","key","extra-certs","tls-auth","tls-crypt","tls-crypt-v2","secret","auth-user-pass"],name)>=0){
    if(arg&&arg!="[inline]")return error("Профиль ссылается на внешний файл. Вложите его содержимое в .ovpn или заполните поле вручную.");
    if(name=="auth-user-pass")login=true;
    else pendingMaterials[name]=true;
-   if(name=="tls-auth"&&arg2){if(index(["0","1"],arg2)<0)return error("Проверьте направление tls-auth.");keyDirection=arg2;}
+   if(index(["tls-auth","secret"],name)>=0&&arg2){if(index(["0","1"],arg2)<0)return error("Проверьте направление ключа.");keyDirection=arg2;}
   }else if(name=="key-direction"){
    if(index(["0","1"],arg)<0)return error("Проверьте key-direction.");
    keyDirection=arg;
   }else if(name=="remote-cert-tls"){
-   if(arg!="server")return error("Принимается только remote-cert-tls server.");
+   if(index(["server","none"],arg)<0)return error("Проверьте remote-cert-tls.");
+   serverPurpose=arg=="server";tls.remote_certificate_tls=arg;
   }else if(name=="remote-cert-eku"){
    let joined=join(" ",slice(parts,1));
    if(!match(joined,/^(TLS Web Server Authentication|serverAuth|1\.3\.6\.1\.5\.5\.7\.3\.1)$/i))return error("Неподдерживаемая проверка EKU.");
+   serverPurpose=true;tls.remote_certificate_tls="server";
   }else if(name=="ns-cert-type"){
    if(arg!="server")return error("Проверьте ns-cert-type.");
    tls.ns_certificate_type="server";
+   if(!serverPurpose)tls.remote_certificate_tls="none";
+  }else if(name=="ifconfig"){
+   let ip=require("core.ip");
+   if(!ip.valid_ipv4(arg)||!ip.valid_ipv4(arg2))return error("Проверьте ifconfig.");
+   let prefix=ipv4MaskLength(arg2);
+   if(prefix>=0&&prefix<31)push(staticAddresses,arg+"/"+prefix);
+   else{push(staticAddresses,arg+"/32");staticPeer=arg2;}
+  }else if(name=="ifconfig-ipv6"){
+   let ip=require("core.ip"),address=index(arg,"/")>=0?arg:arg+"/128";
+   if(!ip.valid_ip_cidr(address)||!ip.valid_ipv6(split(address,"/")[0])||(arg2&&!ip.valid_ipv6(arg2)))return error("Проверьте ifconfig-ipv6.");
+   push(staticAddresses,address);staticPeer6=arg2||null;
   }else if(name=="verify-x509-name"){
    let typeName=arg2||"subject";
    if(!arg||index(["subject","name","name-prefix"],typeName)<0)return error("Проверьте verify-x509-name.");
@@ -3742,7 +3908,7 @@ function parseOvpn(raw){
   if(!length(pins)||index(pins,null)>=0)return {error:"Проверьте отпечатки SHA-256."};
   tls.peer_fingerprint=[...(tls.peer_fingerprint||[]),...pins];
  }
- if(!tls.certificate&&!length(tls.peer_fingerprint||[]))return {error:"Укажите встроенный CA или отпечаток SHA-256 сервера."};
+ if(!blocks.secret&&!tls.certificate&&!length(tls.peer_fingerprint||[]))return {error:"Укажите встроенный CA или отпечаток SHA-256 сервера."};
  for(let key in ["tls-auth","tls-crypt","tls-crypt-v2"])if(blocks[key]){
   if(wrap)return {error:"Указано несколько режимов защиты управляющего канала."};
   let marker=key=="tls-crypt-v2"?/^-----BEGIN OpenVPN tls-crypt-v2 client key-----$/:/^-----BEGIN OpenVPN Static key V1-----$/;
@@ -3763,6 +3929,17 @@ function parseOvpn(raw){
  }
  if(length(servers)==1&&!servers[0].network){endpoint.server=servers[0].server;endpoint.server_port=servers[0].server_port;}
  else endpoint.servers=servers;
+ if(blocks.secret){
+  if(!ovpnStaticKey(blocks.secret)||!length(staticAddresses))return {error:"Статический ключ требует корректный блок secret и адреса ifconfig."};
+  if(tls.certificate||tls.client_certificate||tls.client_key||tls.control_wrap||login||blocks["auth-user-pass"])return {error:"Статический ключ нельзя объединить с настройками TLS или логином."};
+  if(oldCipher&&match(oldCipher,/-(GCM|POLY1305)$/i))return {error:"Для статического ключа нужен совместимый CBC-шифр."};
+  endpoint.mode="static_key";endpoint.static_key=blocks.secret;endpoint.cipher=oldCipher||"BF-CBC";endpoint.address=staticAddresses;
+  if(keyDirection!=null)endpoint.key_direction=keyDirection=="1"?"client":"server";
+  if(staticPeer)endpoint.peer_address=staticPeer;
+  if(staticPeer6)endpoint.peer_address_ipv6=staticPeer6;
+  for(let k in ["tls","data_ciphers","data_ciphers_fallback","compression","compression_lzo","allow_compression","renegotiate_interval","renegotiate_disabled"])delete endpoint[k];
+  return {endpoint,login:false,remotes:length(servers),ignored:keys(ignored)};
+ }
  if(oldCipher&&!endpoint.data_ciphers_fallback)endpoint.data_ciphers_fallback=oldCipher;
  if(blocks["auth-user-pass"]){
   let a=blocks["auth-user-pass"];
@@ -3780,7 +3957,8 @@ function importOvpn(id,m){
   return nativeTunnelView(c,id,false,"Telegram не удалил сообщение. Профиль не импортирован.");
  let result=parseOvpn(raw);
  if(!result.endpoint)return nativeTunnelView(c,id,false,result.error);
- let note="Серверов: "+result.remotes+"\nТранспорт: "+uc(result.endpoint.network)+"\nПроверка сервера: "+(result.endpoint.tls.certificate?"сертификат CA":"отпечаток SHA-256");
+ let note="Серверов: "+result.remotes+"\nТранспорт: "+uc(result.endpoint.network)+"\nПроверка сервера: "+
+  (result.endpoint.mode=="static_key"?"статический ключ":result.endpoint.tls?.certificate?"сертификат CA":"отпечаток SHA-256");
  if(result.login&&!result.endpoint.username)note+="\nПосле импорта введите логин и пароль в редакторе.";
  if(length(result.ignored))note+="\nЛокальные параметры клиента пропущены: "+join(", ",result.ignored)+".";
  return ask({ovpnJob:id,endpoint:result.endpoint},"Заменить параметры туннеля данными из профиля в черновике?\n\n"+note);
@@ -3793,19 +3971,32 @@ function commitOvpn(a){
 }
 let advancedTunnelValues={
  "openvpn-client":{
+  ovpn_mode:["Режим OpenVPN","root",["tls","static_key"]],
+  static_key:["Статический ключ","root","staticmaterial",true],
+  key_direction:["Направление статического ключа","root",["client","server"]],
+  static_cipher:["Шифр статического ключа","root",["AES-256-CBC","AES-192-CBC","AES-128-CBC","CAMELLIA-256-CBC","CAMELLIA-128-CBC","BF-CBC","NONE"]],
+  address:["Адреса туннеля","root","cidrs"],peer_address:["IPv4 пира","root","ipv4"],
+  peer_address_ipv6:["IPv6 пира","root","ipv6"],
   servers:["Список серверов","root","remotes"],
   server_name:["Имя сертификата сервера","tls","plain"],server_name_type:["Способ проверки имени","tls",["subject","name","name-prefix"]],
+  verify_purpose:["Назначение сертификата сервера","tls",["server","ns","none"]],
   peer_fingerprint:["Отпечатки SHA-256","tls","pins"],version_min:["Минимальный TLS","tls",["1.2","1.3"]],
+  tls_cipher:["Шифры TLS","tls","plain"],
   certificate_profile:["Профиль сертификата","tls",["legacy","preferred","suiteb"]],
   data_ciphers:["Шифры канала","root","ciphers"],data_ciphers_fallback:["Резервный шифр","root","algorithm"],auth:["Алгоритм аутентификации","root","algorithm"],
-  remote_random:["Перемешивать адреса","root","flag"],mtu:["MTU","root","integer"],mss_fix:["MSS","root","integer"],
-  ping_interval:["Интервал ping, с","root","duration"],ping_restart:["Тайм-аут ping, с","root","duration"],renegotiate_interval:["Интервал смены ключа, с","root","duration"],
+  ovpn_compression:["Сжатие OpenVPN","root",["off","stub","stub-v2","lz4","lz4-v2","lzo-no","lzo-yes","lzo-adaptive"]],
+  remote_random:["Перемешивать адреса","root","flag"],mtu:["MTU","root","mtu"],fragment:["Размер фрагмента UDP","root","fragment"],mss_fix:["MSS (0 — выключить)","root","integer-zero"],
+  ping_interval:["Интервал ping, с","root","duration"],ping_restart:["Тайм-аут ping (0 — выключить)","root","duration-zero"],renegotiate_interval:["Интервал смены ключа (0 — выключить)","root","duration-zero"],
   wrap_type:["Защита управляющего канала","wrap",["tls_auth","tls_crypt","tls_crypt_v2"]],
   wrap_direction:["Направление tls-auth","wrap",["client","server"]],wrap_key:["Ключ управляющего канала","wrap","wrapkey",true]
  },
  openconnect:{
   server_name:["SNI","tls","plain"],peer_fingerprint:["Отпечатки TLS","tls","ocpins"],
   system_trust_disabled:["Только указанный CA или отпечаток","tls","flag"],client_key_password:["Пароль закрытого ключа","tls","plain",true],
+  insecure:["Не проверять сертификат сервера","tls","flag"],
+  allow_insecure_crypto:["Разрешить устаревшее шифрование","root","flag"],
+  browser_signin:["Вход через браузер","root","flag"],
+  oc_compression:["Сжатие OpenConnect","root",["default","off","all"]],
   no_udp:["Отключить UDP","root","flag"],ipv6_disabled:["Отключить IPv6","root","flag"],pfs:["Требовать PFS","root","flag"],
   reported_os:["ОС клиента","root",["linux-64","linux","win","mac-intel","android","apple-ios"]],
   version:["Версия клиента","root","plain"],local_hostname:["Локальное имя","root","plain"],user_agent:["User-Agent","root","plain"],
@@ -3823,16 +4014,87 @@ function advancedStore(e,path,create){
  return e;
 }
 function actualAdvancedKey(k){
- return replace(k,/^(token_|wrap_)/,"");
+ return ({static_cipher:"cipher",tls_cipher:"cipher"})[k]||replace(k,/^(token_|wrap_)/,"");
+}
+function advancedFieldNames(t,e){
+ let fields=advancedTunnelValues[t.kind],names=keys(fields||{});
+ if(t.kind!="openvpn-client")return names;
+ let staticFields=["static_key","key_direction","static_cipher","address","peer_address","peer_address_ipv6"];
+ let tlsOnly=["data_ciphers","data_ciphers_fallback","auth","renegotiate_interval"];
+ return filter(names,k=>e.mode=="static_key"?
+  fields[k][1]!="tls"&&fields[k][1]!="wrap"&&index(tlsOnly,k)<0:
+  index(staticFields,k)<0);
+}
+function advancedDisabledKey(key){
+ return ({mss_fix:"mss_fix_disabled",ping_restart:"ping_restart_disabled",renegotiate_interval:"renegotiate_disabled"})[key];
+}
+function advancedValue(e,f,key){
+ let fields=advancedStore(e,f[1],false),k=actualAdvancedKey(key);
+ if(key=="ovpn_mode")return e.mode=="static_key"?"static_key":"tls";
+ if(key=="verify_purpose")return e.tls?.remote_certificate_tls=="none"?(e.tls?.ns_certificate_type=="server"?"ns":"none"):"server";
+ if(key=="ovpn_compression")return e.compression_lzo?"lzo-"+e.compression_lzo:e.compression||"off";
+ if(key=="oc_compression")return e.compression_disabled?"off":e.compression_mode=="all"?"all":"default";
+ if(key=="browser_signin")return e.external_auth_disabled!==true;
+ let disabled=advancedDisabledKey(k);
+ if(disabled&&fields?.[disabled])return "0";
+ return fields?.[k]??fields?.[k+"_path"];
+}
+function writeAdvancedSpecial(e,key,value,clear){
+ if(key=="ovpn_mode"){
+  let wanted=clear?"tls":value;
+  if(wanted=="static_key"){
+   if(e.mode!="static_key"){
+    for(let k in ["tls","username","password","data_ciphers","data_ciphers_fallback","auth","renegotiate_interval","renegotiate_disabled"])delete e[k];
+    e.mode="static_key";
+   }
+  }else if(e.mode=="static_key"){
+   for(let k in ["mode","static_key","static_key_path","key_direction","cipher","address","peer_address","peer_address_ipv6"])delete e[k];
+   e.tls={};
+  }
+  return true;
+ }
+ if(key=="verify_purpose"){
+  e.tls??={};delete e.tls.remote_certificate_tls;delete e.tls.ns_certificate_type;
+  if(!clear&&value!="server"){e.tls.remote_certificate_tls="none";if(value=="ns")e.tls.ns_certificate_type="server";}
+  return true;
+ }
+ if(key=="ovpn_compression"){
+  delete e.compression;delete e.compression_lzo;delete e.allow_compression;
+  if(!clear&&value!="off"){
+   if(substr(value,0,4)=="lzo-")e.compression_lzo=substr(value,4);
+   else e.compression=value;
+   if(index(["lz4","lz4-v2","lzo-yes","lzo-adaptive"],value)>=0)e.allow_compression="asym";
+  }
+  return true;
+ }
+ if(key=="oc_compression"){
+  delete e.compression_disabled;delete e.compression_mode;
+  if(!clear&&value=="off")e.compression_disabled=true;
+  if(!clear&&value=="all")e.compression_mode="all";
+  return true;
+ }
+ if(key=="browser_signin"){
+  if(clear||!value)e.external_auth_disabled=true;else delete e.external_auth_disabled;
+  return true;
+ }
+ let disabled=advancedDisabledKey(key);
+ if(disabled){
+  delete e[key];delete e[disabled];
+  if(!clear){
+   if(value==0||value=="0s")e[disabled]=true;else e[key]=value;
+  }
+  return true;
+ }
+ return false;
 }
 function advancedTunnelCard(id,page,note){
  let t=nativeTunnel(cursor(),id),fields=advancedTunnelValues[t?.kind];
  if(!fields)return sections();
- let e=parse(t.endpoint_json||"")||{},enabled=keys(fields),start=max(0,int(page||0)*8),rows=[],lines=[];
+ let e=parse(t.endpoint_json||"")||{},enabled=advancedFieldNames(t,e),start=max(0,int(page||0)*8),rows=[],lines=[];
  if(start>=length(enabled))start=0;
  if(note)push(lines,note,"");
  for(let key in slice(enabled,start,start+8)){
-  let f=fields[key],value=advancedStore(e,f[1],false)?.[actualAdvancedKey(key)];
+  let f=fields[key],value=advancedValue(e,f,key);
   let display=f[3]?(value?"задано":"—"):f[2]=="flag"?(value?"включено":"выключено"):
    value==null?"—":label(join(", ",listOf(value)),45);
   push(lines,f[0]+": "+display);
@@ -3849,22 +4111,29 @@ function setAdvancedTunnel(input,m,choice,clear){
  let c=cursor(),t=nativeTunnel(c,input.id),f=advancedTunnelValues[t?.kind]?.[input.key],text=trim(m?.text||"");
  if(!f)return sections();
  let e=parse(t.endpoint_json||"")||{type:t.kind},key=actualAdvancedKey(input.key),path=f[1],typeName=f[2];
+ if(index(advancedFieldNames(t,e),input.key)<0)return advancedTunnelCard(input.id,0,"Параметр недоступен в выбранном режиме.");
  let fields=advancedStore(e,path,!clear),value=text,good=length(text)>0&&length(text)<=3900;
  let fail=msg=>advancedTunnelCard(input.id,0,msg);
  if(f[3]&&!clear&&choice==null&&mode=="run"&&!api("deleteMessage",{chat_id:owner,message_id:m.message_id})?.ok)
   return fail("Telegram не удалил сообщение. Изменения не сохранены.");
  if(clear){
-  if(fields)delete fields[key];
+  if(!writeAdvancedSpecial(e,input.key,null,true)&&fields){delete fields[key];if(typeName=="staticmaterial"||typeName=="wrapkey")delete fields[key+"_path"];}
   if(path=="token"&&(!e.token?.mode||!length(keys(e.token))))delete e.token;
-  if(path=="wrap"&&(!e.tls.control_wrap.type||!length(keys(e.tls.control_wrap))))delete e.tls.control_wrap;
+  if(path=="wrap"&&e.tls?.control_wrap&&(!e.tls.control_wrap.type||!length(keys(e.tls.control_wrap))))delete e.tls.control_wrap;
  }else{
   if(type(typeName)=="array"){
    good=!!match(choice||"",/^[0-9]+$/)&&int(choice)<length(typeName);
    if(good)value=typeName[int(choice)];
-  }else if(typeName=="flag"){value=!fields[key];good=true;}
-  else if(typeName=="integer"||typeName=="duration"){
-   good=!!match(text,/^[0-9]{1,6}$/)&&int(text)>0&&(typeName!="integer"||int(text)<=65535);
-   value=typeName=="integer"?int(text):int(text)+"s";
+  }else if(typeName=="flag"){value=!advancedValue(e,f,input.key);good=true;}
+  else if(index(["integer","duration","integer-zero","duration-zero","mtu","fragment"],typeName)>=0){
+   let duration=substr(typeName,0,8)=="duration",minimum=index(["integer-zero","duration-zero"],typeName)>=0?0:typeName=="mtu"?576:typeName=="fragment"?68:1;
+   good=!!match(text,/^[0-9]{1,6}$/)&&int(text)>=minimum&&(duration||int(text)<=65535)&&
+    (typeName!="fragment"||e.network!="tcp");
+   value=duration?int(text)+"s":int(text);
+  }else if(typeName=="cidrs"){
+   value=validateCidrs(text);good=!!value;
+  }else if(typeName=="ipv4"||typeName=="ipv6"){
+   good=typeName=="ipv4"?!!require("core.ip").valid_ipv4(text):!!require("core.ip").valid_ipv6(text);
   }else if(typeName=="pins"||typeName=="ocpins"){
    let pins=split(text,/[[:space:],]+/);
    value=[];
@@ -3878,10 +4147,12 @@ function setAdvancedTunnel(input,m,choice,clear){
    good=good&&length(value)>0&&length(value)<=10;
   }else if(typeName=="ciphers"){good=!!match(text,/^[A-Za-z0-9_-]+([:, ]+[A-Za-z0-9_-]+)*$/);value=split(text,/[:, ]+/);}
   else if(typeName=="algorithm")good=!!match(text,/^[A-Za-z0-9_-]{1,80}$/);
-  else if(typeName=="wrapkey"){
-   value=split(text,"\n");
+  else if(typeName=="wrapkey"||typeName=="staticmaterial"){
+   value=split(replace(text,/\r/g,""),"\n");
    let marker=fields.type=="tls_crypt_v2"?/^-----BEGIN OpenVPN tls-crypt-v2 client key-----$/:/^-----BEGIN OpenVPN Static key V1-----$/;
-   good=!!fields.type&&ovpnPem(value,marker);
+   good=(typeName=="staticmaterial"||!!fields.type)&&(routerMaterialPath(text)||
+    (typeName=="staticmaterial"?ovpnStaticKey(value):ovpnPem(value,marker)));
+   if(good&&routerMaterialPath(text))value=text;
   }else if(typeName=="remotes"){
    value=[];
    for(let line in split(text,"\n")){
@@ -3915,7 +4186,12 @@ function setAdvancedTunnel(input,m,choice,clear){
    if(key=="type"&&fields.type!=value){fields={};e.tls.control_wrap=fields;}
    if(key=="direction"&&fields.type!="tls_auth")return fail("Направление задаётся только для tls-auth.");
   }
-  fields[key]=value;
+  if(!writeAdvancedSpecial(e,input.key,value,false)){
+   if(typeName=="wrapkey"||typeName=="staticmaterial"){
+    if(type(value)=="string"){fields[key+"_path"]=value;delete fields[key];}
+    else{fields[key]=value;delete fields[key+"_path"];}
+   }else fields[key]=value;
+  }
  }
  if(!c.set("forkop",input.id,"endpoint_json",sprintf("%J",e))||!c.commit("forkop"))die("advanced tunnel");
  return advancedTunnelCard(input.id,0,"Изменено в черновике.");
@@ -3923,6 +4199,7 @@ function setAdvancedTunnel(input,m,choice,clear){
 function openAdvancedField(id,key){
  let t=nativeTunnel(cursor(),id),f=advancedTunnelValues[t?.kind]?.[key];
  if(!f)return sections();
+ if(index(advancedFieldNames(t,parse(t.endpoint_json||"")||{}),key)<0)return advancedTunnelCard(id);
  let rows=[];
  if(f[2]=="flag")return setAdvancedTunnel({id,key},null,null,false);
  if(type(f[2])=="array"){
@@ -4074,8 +4351,7 @@ function dnsSettingsPanel(id,note){
  push(rows,[button((route?"":"✓ ")+"Напрямую","dnsdirect:"+id)]);
  for(let target in slice(filter(secList(c),v=>v.enabled!="0"&&v.action=="connection"&&v[".name"]!=d.owner),0,15)){
   let ref="dnsroute:"+id+":"+target[".name"];
-  if(length(callbackPrefix+ref)<=64)
-   push(rows,[button((route&&s[d.target]==target[".name"]?"✓ ":"")+"Через "+label(target.label||target[".name"],35),ref)]);
+  push(rows,[button((route&&s[d.target]==target[".name"]?"✓ ":"")+"Через "+label(target.label||target[".name"],35),ref)]);
  }
  if(id=="settings")push(rows,[button("Статические записи","dnshosts")]);
  push(rows,[button("‹ Назад",d.back)],back());
@@ -4379,8 +4655,7 @@ function cascadeRouteCard(c,child,note){
  for(let key,v in map.sections){
   if(key==child.section||!map.sources[key]||reachesSection(map.edges,key,child.section))continue;
   let ref="cascadeset:"+id+":"+key;
-  if(length(callbackPrefix+ref)<=64)
-   push(rows,[button((child.detour_section==key?"✓ ":"")+"Через "+label(v.label||key,42),ref)]);
+  push(rows,[button((child.detour_section==key?"✓ ":"")+"Через "+label(v.label||key,42),ref)]);
  }
  if(length(rows)==1)push(lines,"Других включённых секций с подключениями без цикла сейчас нет.");
  let previous=child[".type"]=="subscription_url"?"childcfg:"+id:"route:"+child.section+":uri";
@@ -4587,8 +4862,7 @@ function downloadRoutePanel(kind,note){
  for(let id,v in available.sections){
   if(!available.sources[id])continue;
   let ref="dlset:"+kind+":"+id;
-  if(length(callbackPrefix+ref)<=64)
-   push(rows,[button((indirect&&targetId==id?"✓ ":"")+"Через "+label(v.label||id,40),ref)]);
+  push(rows,[button((indirect&&targetId==id?"✓ ":"")+"Через "+label(v.label||id,40),ref)]);
  }
  if(length(rows)==1)push(lines,"Нет другой доступной настройки маршрута. Нужна включённая секция Connection с рабочим источником.");
  push(rows,[button("‹ Обновления","cfg:updates")],back());
@@ -4640,15 +4914,16 @@ function handle(u){
  if(q){
   if(mode!="test")api("answerCallbackQuery",{callback_query_id:q.id});
   editing=null;
+  awaiting=null;
   let data=q.data||"";
-  if(substr(data,0,length(callbackPrefix))!=callbackPrefix){
+  let action=decodeCallback(data);
+  if(!action){
    pending=null;
    monitorFollow=null;
    componentFollow=null;
    dashboardFollow=null;
    return home();
   }
-  let action=substr(data,length(callbackPrefix));
   if(monitorFollow&&(!match(action,/^(connections|closed|connsort|connfollow)(:|$)/)||monitorFollow.mid!=mid))monitorFollow=null;
   if(dashboardFollow&&(dashboardFollow.mid!=mid||!match(action,/^(dashboard$|dash:|dfollow:)/)))dashboardFollow=null;
   if(componentFollow&&(componentFollow.mid!=mid||
@@ -4689,6 +4964,14 @@ function handle(u){
    return type(confirmed)=="object"?perform(confirmed):sectionAction(confirmed,true);
   }
   pending=null;
+  if(action=="subs")return subscriptions();
+  if(action=="subadd")return subscriptionTargetPage();
+  if(action=="subsync")return view("subupdate");
+  if(match(action,/^subkey:[A-Za-z0-9_]+$/))return inputLink(split(action,":")[1]);
+  if(match(action,/^(subpage|subpick):[0-9]+:[0-9]+$/)){
+   let p=split(action,":");
+   return p[0]=="subpage"?subscriptionTargetPage(p[1],p[2]):pickSubscriptionTarget(p[1],p[2]);
+  }
   if(match(action,/^(cascade|cascadeset|excludetypes|excludemode|excludeclear|excludetoggle):/)){
    let p=split(action,":");
    return p[0]=="cascade"||p[0]=="cascadeset"?cascadeAction(p[0],p[1],p[2]):exclusionsAction(p[0],p[1],p[2]);
@@ -4697,13 +4980,16 @@ function handle(u){
   if(match(action,/^(dall|djob|dcancel|dglist|dgroup|dnode|dnodeq|dlink|dpin|dtails|dtshow|dtping)(:|$)/))return dashboardExtra(action);
   if(match(action,/^(netexclude|netexinput|netexdev|dlroute|dlset|dlreseturl)(:|$)/))return networkSettingsAction(action);
   if(action=="cfgkeyclear")return setConfig("yacd_secret_key",null,"clear");
+  if(action=="cfgkeygen")return setConfig("yacd_secret_key",null,"generate");
+  if(match(action,/^vpnauto:/))return extraView(action);
   if(match(action,/^(secdevices|secdevicepick|secdevicetext):/))return sectionDeviceAction(action);
   if(match(action,/^(compout|compfollow|compstop|compinput|comptext|componentremove)(:|$)/)){
    let p=split(action,":");return componentAction(p[0],p[1],p[2]);
   }
-  if(match(action,/^(clcfg|clflow):/)){
+  if(match(action,/^(clcfg|clflow|clgen):/)){
    let p=split(action,":");
    if(p[0]=="clflow")return saveClientEdit({id:p[1],clientId:p[2],key:"flow"},null,p[3]);
+   if(p[0]=="clgen")return saveClientEdit({id:p[1],clientId:p[2],key:p[3]},null,"generate");
    return clientEdit(p[1],p[2],p[3]);
   }
   if(match(action,/^diagroute:[0-9]+(:retry)?$/)){
@@ -4757,6 +5043,8 @@ function handle(u){
  let fieldInput=editing;
  editing=null;
  let isBotCommand=match(text,/^\/(start|vpn|settings|status|monitor|logs|components|dashboard|sections)(@[a-zA-Z0-9_]+)?$/);
+ if(awaiting&&!isBotCommand)return acceptLink(u.message);
+ awaiting=null;
  if(fieldInput?.configKey&&index(["core_path","yacd_key"],configFields[fieldInput.configKey]?.kind)>=0&&
     time()<=fieldInput.until&&text&&!isBotCommand)
   return setConfig(fieldInput.configKey,trim(text),null,u.message.message_id);
@@ -4816,6 +5104,20 @@ function monitor(){
 }
 if(!match(owner,/^[1-9][0-9]{4,15}$/))exit(1);
 if(mode=="test"){
+ let startupAttempts=0,startupWaits=0;
+ let fakeStartup=(method,body)=>{
+  if(method=="getMe"){
+   startupAttempts++;
+   return startupAttempts<=8?null:{ok:true,result:{username:"fixture_test_bot",is_bot:true}};
+  }
+  return startupAttempts<=8?null:{ok:true,result:{url:""}};
+ };
+ if(!awaitTelegram(true,fakeStartup,()=>startupWaits++)||startupAttempts!=9||startupWaits!=8)
+  die("Telegram startup recovery");
+ startupAttempts=0;
+ if(awaitTelegram(false,fakeStartup,()=>{})||startupAttempts!=5)die("Telegram bounded verification");
+ if(awaitTelegram(true,()=>({ok:false,error_code:401}),()=>die("invalid token retried")))die("Telegram terminal auth");
+ print("TELEGRAM STARTUP RECOVERY OK\n");
  if(!validTelegramDocumentId("Fixture_A-1")||validTelegramDocumentId("")||validTelegramDocumentId("Fixture/A"))
   die("Telegram document ID");
  let u={message:{from:{id:int(owner)},chat:{id:int(owner),type:"private"}}};
@@ -4825,6 +5127,31 @@ if(mode=="test"){
  for(let row in menu())for(let b in row)if(length(b.callback_data)>64)exit(7);
  print("ACL + callbacks OK\n",status(),"\n",nodes(),"\n",traffic(),"\n",dns(),"\n",routes(),"\n");
  work="/tmp/tg-draft-test/";draft=work+"forkop";base=work+"base";saved=work+"saved";reset();
+ let longId="audit_section_with_a_long_identifier_for_callback_regression_test_123456789";
+ let longAction="toggle:"+longId,longButton=button("Test long callback",longAction);
+ if(length(longButton.callback_data)>64||decodeCallback(longButton.callback_data)!=longAction||
+    decodeCallback(callbackPrefix+"@unknown")!=null||decodeCallback("wrong")!=null)die("callback reference");
+ let longCursor=cursor();
+ if(!longCursor.set("forkop",longId,"section")||!longCursor.set("forkop",longId,"enabled","0")||
+    !longCursor.set("forkop",longId,"action","block")||!longCursor.set("forkop",longId,"destinations","example.org")||
+    !longCursor.commit("forkop"))die("long section fixture");
+ handle({update_id:42,callback_query:{id:"fixture",data:longButton.callback_data,
+  from:{id:int(owner)},message:{message_id:123,chat:{id:int(owner),type:"private"},from:{is_bot:true}}}});
+ if(cursor().get("forkop",longId,"enabled")!="1")die("callback dispatch");
+ reset();
+ print("LONG CALLBACK DISPATCH OK\n");
+ initDraft();
+ let realLive=live,fixtureLive=work+"fixture-live",originalDraft=fs.readfile(draft);
+ live=fixtureLive;
+ let cleanUpdate=originalDraft+"\n# external update\n";
+ write(live,cleanUpdate);initDraft();
+ if(fs.readfile(draft)!=cleanUpdate||fs.readfile(base)!=cleanUpdate||draftNotice())die("clean draft rebase");
+ let dirtyDraft=cleanUpdate+"# bot edit\n";
+ write(draft,dirtyDraft);write(live,cleanUpdate+"# other edit\n");initDraft();
+ if(fs.readfile(draft)!=dirtyDraft||fs.readfile(base)!=cleanUpdate||
+    index(draftNotice()||"","заблокировано")<0)die("dirty draft conflict");
+ live=realLive;fs.unlink(fixtureLive);reset();
+ print("LUCI DRAFT SYNC OK\n");
  if(esc("<a&b>")!="&lt;a&amp;b&gt;")die("escaping");
  let main=menu();
  if(length(main)!=5||length(main[0])!=2||main[0][0].callback_data!=callbackPrefix+"sections"||
@@ -5157,6 +5484,64 @@ if(mode=="test"){
  let oc=parse(cursor().get("forkop",ocId,"endpoint_json"));
  if(!oc.token?.secret||oc.token.mode!="totp"||oc.tls?.server_name!="vpn.example.org"||
     oc.form_entries[0].value!="home"||oc.server!="vpn.example.org:444/group")die("openconnect advanced");
+ // Additional LuCI conditional-field checks on an isolated draft.
+ seq=932;nativeTunnelAction("ntadd",originalSection,"openvpn-client");
+ let staticId="tun_932",staticHex="";
+ for(let i=0;i<16;i++)staticHex+=sprintf("%032x",i);
+ let staticPem="-----BEGIN OpenVPN Static key V1-----\n"+staticHex+"\n-----END OpenVPN Static key V1-----";
+ let staticText=join("\n",["dev tun","remote 192.0.2.1 1194","ifconfig 10.250.0.2 10.250.0.1",
+  "cipher AES-256-CBC","key-direction 1","<secret>",staticPem,"</secret>"]);
+ let staticProfile=parseOvpn(staticText);
+ if(staticProfile.error||staticProfile.endpoint?.mode!="static_key"||staticProfile.endpoint.peer_address!="10.250.0.1"||
+    staticProfile.endpoint.key_direction!="client")die("static OpenVPN import");
+ commitOvpn({ovpnJob:staticId,endpoint:staticProfile.endpoint});
+ setAdvancedTunnel({id:staticId,key:"static_cipher"},null,"0");
+ setAdvancedTunnel({id:staticId,key:"address"},{text:"10.250.0.2/32"});
+ setAdvancedTunnel({id:staticId,key:"peer_address"},{text:"10.250.0.1"});
+ setAdvancedTunnel({id:staticId,key:"static_key"},{text:staticPem});
+ setAdvancedTunnel({id:staticId,key:"mss_fix"},{text:"0"});
+ setAdvancedTunnel({id:staticId,key:"fragment"},{text:"1300"});
+ setAdvancedTunnel({id:staticId,key:"ping_restart"},{text:"0"});
+ let staticEndpoint=parse(cursor().get("forkop",staticId,"endpoint_json"));
+ if(!staticEndpoint.mss_fix_disabled||!staticEndpoint.ping_restart_disabled||staticEndpoint.fragment!=1300||
+    staticEndpoint.address?.[0]!="10.250.0.2/32"||staticEndpoint.cipher!="AES-256-CBC")die("static OpenVPN fields");
+ let staticCheck=work+"static-ovpn-check.json",staticLog=work+"static-ovpn-check.log";
+ staticEndpoint.tag="audit-static-ovpn";
+ write(staticCheck,sprintf("%J",{endpoints:[staticEndpoint],outbounds:[{type:"direct",tag:"direct"}],route:{final:staticEndpoint.tag}}));
+ if(system("sing-box check -c "+staticCheck+" >"+staticLog+" 2>&1")!=0)die("sing-box rejected static OpenVPN profile");
+ fs.unlink(staticCheck);fs.unlink(staticLog);
+ setAdvancedTunnel({id:staticId,key:"ovpn_mode"},null,"0");
+ setAdvancedTunnel({id:staticId,key:"verify_purpose"},null,"1");
+ setAdvancedTunnel({id:staticId,key:"tls_cipher"},{text:"DEFAULT"});
+ setAdvancedTunnel({id:staticId,key:"ovpn_compression"},null,"3");
+ setAdvancedTunnel({id:staticId,key:"renegotiate_interval"},{text:"0"});
+ let tlsEndpoint=parse(cursor().get("forkop",staticId,"endpoint_json"));
+ if(tlsEndpoint.mode||tlsEndpoint.static_key||tlsEndpoint.tls?.remote_certificate_tls!="none"||
+    tlsEndpoint.tls?.ns_certificate_type!="server"||tlsEndpoint.tls?.cipher!="DEFAULT"||
+    tlsEndpoint.compression!="lz4"||tlsEndpoint.allow_compression!="asym"||!tlsEndpoint.renegotiate_disabled)die("OpenVPN TLS options");
+ setAdvancedTunnel({id:ocId,key:"browser_signin"},null,null);
+ setAdvancedTunnel({id:ocId,key:"oc_compression"},null,"2");
+ setAdvancedTunnel({id:ocId,key:"allow_insecure_crypto"},null,null);
+ setAdvancedTunnel({id:ocId,key:"insecure"},null,null);
+ let ocAdvanced=parse(cursor().get("forkop",ocId,"endpoint_json"));
+ if(ocAdvanced.external_auth_disabled!=null||ocAdvanced.compression_mode!="all"||
+    !ocAdvanced.allow_insecure_crypto||!ocAdvanced.tls?.insecure)die("OpenConnect conditional options");
+ setAdvancedTunnel({id:ocId,key:"browser_signin"},null,null,true);
+ setAdvancedTunnel({id:ocId,key:"oc_compression"},null,"1");
+ setAdvancedTunnel({id:ocId,key:"insecure"},null,null,true);
+ ocAdvanced=parse(cursor().get("forkop",ocId,"endpoint_json"));
+ if(ocAdvanced.external_auth_disabled!==true||!ocAdvanced.compression_disabled||
+    ocAdvanced.compression_mode||ocAdvanced.tls?.insecure)die("OpenConnect reset options");
+ seq=933;nativeTunnelAction("ntadd",originalSection,"warp");
+ let warpId="tun_933",warpKey=b64enc(serverRandom(32));
+ setNativeTunnelField({id:warpId,key:"warp_profile_id"},{text:"audit-profile"});
+ setNativeTunnelField({id:warpId,key:"warp_profile_auth_token"},{text:"audit-token"});
+ setNativeTunnelField({id:warpId,key:"warp_profile_private_key"},{text:warpKey});
+ let warpFixture=cursor().get_all("forkop",warpId);
+ if(warpFixture.warp_profile_id!="audit-profile"||warpFixture.warp_profile_auth_token!="audit-token"||
+    warpFixture.warp_profile_private_key!=warpKey)die("WARP manual profile fields");
+ print("ADDITIONAL LUCI CONDITIONAL FIELDS OK\n");
+ // End additional conditional-field checks.
  let signing=fs.popen("sing-box generate tls-keypair vpn.example.org 2>/dev/null","r");
  let pem=signing?.read("all");signing?.close();
  let ca=[],inside=false;
@@ -5207,6 +5592,22 @@ if(mode=="test"){
     clientEdited.flow!="xtls-rprx-vision")die("client credentials edit");
  pressSetting("clflow:srv_tg1900:cl_tg1901:off");
  if(cursor().get("forkop","cl_tg1901","flow")!=null)die("clear Vision");
+ pressSetting("clgen:srv_tg1900:cl_tg1901:uuid");
+ pressSetting("clgen:srv_tg1900:cl_tg1901:name");
+ let generatedClient=cursor().get_all("forkop","cl_tg1901");
+ if(generatedClient.uuid==clientEdited.uuid||length(generatedClient.uuid)!=36||
+    generatedClient.name==clientEdited.name)die("client generators");
+ let previousPort=cursor().get("forkop","srv_tg1900","listen_port");
+ pressSetting("vpnauto:srv_tg1900:listen_port");
+ if(cursor().get("forkop","srv_tg1900","listen_port")==previousPort)die("port generator");
+ setVpn("srv_tg1900","security","reality");
+ pressSetting("vpnauto:srv_tg1900:tls_server_name");
+ pressSetting("vpnauto:srv_tg1900:reality_short_id");
+ let generatedServer=cursor().get_all("forkop","srv_tg1900");
+ if(index(vpnServerDomains,generatedServer.tls_server_name)<0||
+    !match(generatedServer.reality_short_id?.[0]||"",/^[0-9a-f]{8}$/))die("Reality generators");
+ pressSetting("cfgkeygen");
+ if(!match(cursor().get("forkop","settings","yacd_secret_key")||"",/^[0-9a-f]{32}$/))die("Clash key generator");
  let routeFixture={routes:[{name:"Available",result:"25 мс",checked:true},{name:"Missing",result:"Секция отсутствует в ядре"}]};
  checkRoutePage(routeFixture,0,false);
  if(index(detailText(routeFixture,"routes"),"25 мс")<0||index(detailText(routeFixture,"routes"),"Missing")<0)die("route diagnostics report");
@@ -5283,18 +5684,37 @@ if(mode=="test"){
  testReboot.callback_query.data=callbackPrefix+"status";handle(testReboot);
  if(pending)die("reboot cancellation");
  mid=null;pending=null;
- inputLink(null);
+ let subActor={id:int(owner)};
+ let pressSubscription=action=>handle({update_id:401,callback_query:{id:"fixture",
+  data:callbackPrefix+action,from:subActor,message:callbackMessage}});
+ let typeSubscription=url=>handle({update_id:401,message:{text:url,from:subActor,
+  chat:callbackMessage.chat}});
+ pressSubscription("subs");
+ let originalTargets=subscriptionSections(cursor());
+ let pickerConfig=cursor(),pickerId="audit_subscription_section";
+ if(!pickerConfig.set("forkop",pickerId,"section")||
+    !pickerConfig.set("forkop",pickerId,"action","connection")||
+    !pickerConfig.set("forkop",pickerId,"label","Second subscription section")||
+    !pickerConfig.commit("forkop"))die("subscription picker fixture");
+ pressSubscription("subadd");
+ if(length(subscriptionTargets?.ids||[])!=length(originalTargets)+1||
+    index(subscriptionTargets.ids,pickerId)<0)die("subscription section list");
+ write(draft,original);
+ pressSubscription("subpick:401:0");
+ if(awaiting)die("stale subscription picker");
+ pressSubscription("subadd");
+ if(length(originalTargets)>1)pressSubscription("subpick:401:0");
  if(!awaiting?.target||hostOf("http://x.example.org/key")||hostOf("https://127.0.0.1/key")||hostOf("https://x.example.org/key")!="x.example.org")die("input");
- acceptLink({text:"https://x.example.org/key"});
+ typeSubscription("https://x.example.org/key");
  if(!pending?.action?.subscription||pending.action.tag!="tg401")die("confirm add");
  let sample=pending.action;
  if(hostOf("https://x.example.org/key bad")||hostOf("https://example.org:90000/path"))die("invalid accepted");
  if(!setSubscription(cursor(),sample)||setSubscription(cursor(),sample))die("add subscription");
  write(base,fs.readfile(live));write(draft,fs.readfile(live));
  let first=items(cursor(),"subscription_url")[0][".name"];
- inputLink(first);
+ pressSubscription("subkey:"+first);
  if(awaiting?.id!=first)die("key prompt");
- acceptLink({text:"https://x.example.org/key2"});
+ typeSubscription("https://x.example.org/key2");
  if(pending?.action?.id!=first)die("confirm change");
  if(!setSubscription(cursor(),sample))die("create again");
  sample.id="sub_tg401";sample.url+="2";
@@ -5355,22 +5775,18 @@ if(mode=="test"){
  for(let key in ["github","spotify","ua_blocked"])view("list:"+id+":"+key);
  if(length(cursor().get("forkop",id,"community_lists"))!=3)die("lists");
  print("TABS OK\n");
- view("toggle:"+id);view("act:"+id+":block");view("move:"+id);view("up:"+id);
- if(secList(cursor())[0][".name"]!=id)die("order");
+ view("toggle:"+id);view("act:"+id+":block");view("move:"+id);
+ let originalPos=index(map(secList(cursor()),x=>x[".name"]),id);
+ view("up:"+id);
+ if(originalPos<1||secList(cursor())[originalPos-1][".name"]!=id)die("order");
  view("down:"+id);view("save");view("delete:"+id);sectionAction("delete:"+id,true);view("reset");view("apply");
  if(fs.readfile(live)!=fs.readfile(draft))die("unexpected diff");
  reset();print("TEST OK\n");exit(0);
 }
 if(mode!="run" && mode!="verify" && mode!="register")exit(2);
 configure();
-let me,hook;
-for(let trial=0;trial<5;trial++){
- if(!me?.ok)me=api("getMe",{});
- if(!hook?.ok)hook=api("getWebhookInfo",{});
- if(me?.ok&&hook?.ok)break;
- system("sleep 3");
-}
-if(!me?.ok||!me.result.is_bot||!match(me.result.username||"",/^[A-Za-z0-9_]+$/)||!hook?.ok||hook.result.url!="")exit(8);
+let me=awaitTelegram(mode=="run",api,()=>system(mode=="run"?"sleep 8":"sleep 3"));
+if(!me)exit(8);
 botUsername=me.result.username;
 if(mode=="verify"){print(me.result.username,"\n");exit(0);}
 if(mode=="register"){
